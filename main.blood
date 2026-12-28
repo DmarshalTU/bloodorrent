@@ -1,36 +1,38 @@
 /// A BitTorrent client for the terminal.
 namespace torrent
 
-/// Download a torrent
+/// Download torrents
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, value_name: "TORRENT", help: "A .torrent file or a magnet link")
-    source: str,
+    @cli.Command(positional: true, value_name: "TORRENT", help: ".torrent files or magnet links. Several, or none, open the full-screen view")
+    sources: Vec<str>,
     @cli.Command(short: "o", help: "Folder to download into", default: ".")
     out: str,
-    @cli.Command(short: "s", help: "Keep uploading after the download, until Ctrl-C")
+    @cli.Command(short: "f", help: "Only download these files, such as 1,3-5. -l shows their numbers", default: "")
+    files: str,
+    @cli.Command(short: "l", help: "List the files in the torrent, and stop")
+    list: bool,
+    @cli.Command(short: "s", help: "Keep uploading after the download, until it's stopped")
     seed: bool,
-    @cli.Command(short: "p", help: "Port for incoming connections; the next 9 are tried if it's taken", default: "6881")
+    @cli.Command(help: "Download from start to end, to watch or read it early")
+    in_order: bool,
+    @cli.Command(help: "Most to download per second, such as 500K or 2M", default: "0")
+    down: str,
+    @cli.Command(help: "Most to upload per second", default: "0")
+    up: str,
+    @cli.Command(short: "v", help: "Add the torrents to the full-screen view")
+    view: bool,
+    @cli.Command(short: "p", help: "Port for incoming connections; the next ones are tried if it's taken", default: "6881")
     port: u16,
-    @cli.Command(help: "Most peers to connect to", default: "200")
+    @cli.Command(help: "Most peers to connect to, for each torrent", default: "200")
     max_peers: u64,
     @cli.Command(help: "Also connect to this peer, as IP:PORT (repeatable)")
     peer: Vec<str>,
     @cli.Command(help: "Don't look for peers in the DHT")
     no_dht: bool,
-    @cli.Command(short: "l", help: "List the files in the torrent, and stop")
-    list: bool,
 }
 
 struct Failed { why: str }
-
-/// Threads that check and save pieces.
-const MAX_WORKERS: u64 = 4
-const ANNOUNCE_TIMEOUT_MS: u64 = 15_000
-const GOODBYE_TIMEOUT_MS: u64 = 2_000
-/// Bytes left, as told to trackers before a magnet link's size is known. Not 0, which would
-/// say that we have everything.
-const LEFT_UNKNOWN: u64 = 16_384
 
 pub fn main() -> u8 {
     provide {
@@ -38,8 +40,8 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {
         try {
-            let args = cli.parse_versioned<Args>("torrent", "0.1.0", std.os.args())?
-            if start(args)? { 0 } else { 130 }
+            let args = cli.parse_versioned<Args>("torrent", "0.2.0", std.os.args())?
+            start(args)?
         } catch {
             Failed { why } => { std.sys.Stdio.eprintln("torrent: $why"); 1 }
             metainfo.Invalid { why } => { std.sys.Stdio.eprintln("torrent: $why"); 1 }
@@ -53,183 +55,95 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn load(source: str) -> metainfo.Torrent needs { std.sys.Fs } fails { std.sys.IoError, metainfo.Invalid } {
-    if source.starts_with("magnet:") { return metainfo.parse_magnet(source)? }
-    metainfo.parse(std.sys.Fs.read(source)?)?
-}
+bundle Access = { session.Access, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Signals }
 
-bundle Access = { swarm.Access, tracker.Access, std.tasks.Tasks }
-
-/// Downloads what `args` asks for. False if the user stopped it.
-priv fn start(args: Args) -> bool needs { Access } fails { std.sys.IoError, metainfo.Invalid, Failed } {
-    let t = load(args.source)?
-    if args.list { list_files(t)?; return true }
-    let addrs = t.peers.clone()
-    for text in args.peer {
-        addrs.push(std.sys.SocketAddr.parse(text) ?? fail Failed { why: "\"$text\" isn't an IP:PORT address" })
-    }
+priv fn start(args: Args) -> u8 needs { Access } fails { std.sys.IoError, metainfo.Invalid, Failed } {
+    let folder = saved.folder()
+    if args.sources.is_empty() { fail Failed { why: "name a .torrent file or a magnet link" } }
     if args.max_peers == 0 { fail Failed { why: "--max-peers has to be at least 1" } }
-    // Private torrents only allow peers from their own trackers.
+    let down = limiter.parse(args.down) ?? fail Failed { why: "\"${args.down}\" isn't a speed such as 500K or 2M" }
+    let up = limiter.parse(args.up) ?? fail Failed { why: "\"${args.up}\" isn't a speed such as 500K or 2M" }
+    let t = saved.load(folder, args.sources[0])?
+    if args.list { list_files(t)?; return 0 }
+    for text in args.peer {
+        t.peers.push(std.sys.SocketAddr.parse(text) ?? fail Failed { why: "\"$text\" isn't an IP:PORT address" })
+    }
+    let only: Vec<metainfo.Range> = if args.files.is_empty() { [] } else { metainfo.parse_ranges(args.files)? }
     let private = if t.info is .Some(i) { i.private } else { false }
-    let use_dht = !args.no_dht && !private
     // A seeder can wait for others to connect.
-    if t.trackers.is_empty() && addrs.is_empty() && !use_dht && !args.seed {
+    if t.trackers.is_empty() && t.peers.is_empty() && (args.no_dht || private) && !args.seed {
         fail Failed { why: "this torrent names no trackers or peers, and the DHT is off for it" }
     }
-
-    let random = std.sys.Random.bytes(20) ?? fail Failed { why: "no random numbers" }
-    let peer_id = new_peer_id(random)
-    let (listener, port) = listen(args.port)
-    defer close_listener(listener)
-    if listener < 0 { std.sys.Stdio.eprintln("torrent: ports from ${args.port} are taken, so only outgoing connections are made") }
-
-    let dice = std.bytes.Reader.new(random)
-    let s = swarm.new(t.info_hash, peer_id, port, dice.u64_be() ?? 1)
-    defer storage.close_all(mut s.store)
-    std.sys.Stdio.write_out("${t.name}${if t.info is .Some(i) { "  ${status.bytes(i.total)}" } else { "" }}\n")?
-    let left = LEFT_UNKNOWN
-    if t.info is .Some(info) {
-        swarm.begin(mut s, info.clone(), args.out)?
-        left = s.pieces.left
-        if left == 0 && !args.seed {
-            std.sys.Stdio.write_out("already complete in ${args.out}\n")?
-            return true
-        }
+    let options = swarm.Options {
+        dir: args.out.clone(), saved: saved.prefix(folder, t.info_hash), seed: args.seed,
+        max_peers: args.max_peers, in_order: args.in_order, only,
     }
-    for a in addrs { swarm.enqueue(mut s, a) }
-    let node_id = std.crypto.sha1(random)
+    let task = session.Task { id: 0, run: 1, torrent: t, options, port: args.port, use_dht: !args.no_dht, dht_cache: std.path.join(folder, "dht") }
+    run_one(task, limiter.new(down), limiter.new(up))?
+}
 
+/// Runs one torrent with a progress line. Returns the exit status.
+priv fn run_one(task: session.Task, down: limiter.Limiter, up: limiter.Limiter) -> u8 needs { Access } fails { std.sys.IoError } {
+    let tty = std.sys.Stdio.is_tty(1)
+    let clear = if tty { "\r\x1b[K" } else { "" }
+    if task.torrent.info is .None { std.sys.Stdio.write_out("${task.torrent.name}\n")? }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let totals = swarm.Totals { downloaded: std.sync.Atomic.new(0), uploaded: std.sync.Atomic.new(0), left: std.sync.Atomic.new(left) }
-    let news: std.sync.Channel<swarm.News> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move news)
-    let jobs: std.sync.Channel<storage.Job> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move jobs)
-    let results: std.sync.Channel<storage.Checked> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move results)
-    let poll = std.sys.Poll.open()?
-    defer std.sys.Poll.close(mut poll) ?? ()
-    let waker = poll.waker(std.sys.Token { raw: swarm.WAKE })?
-    defer waker.release()
-    let us = tracker.Announce { info_hash: t.info_hash, peer_id, port, downloaded: 0, uploaded: 0, left, event: .Started }
-    let options = swarm.Options { dir: args.out.clone(), seed: args.seed, max_peers: args.max_peers }
-
-    let finished = scope {
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for url in t.trackers { tasks.push_linear(fork { follow(url, us, totals, news, waker) }) }
-        if use_dht {
-            let open_port: u16 = if listener < 0 { 0 } else { port }
-            tasks.push_linear(fork { dht.follow(t.info_hash, node_id, open_port, news, waker) })
+    let reports: std.sync.Channel<swarm.Report> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move reports)
+    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    scope {
+        let job = fork { session.run(task, reports, stop, down, up) }
+        defer std.tasks.Task.join_ok(move job)
+        defer stop.store(task.run, .Relaxed)
+        let lines: u64 = 0
+        loop {
+            if std.sys.Signals.try_recv(signals)? is .Some(_) { stop.store(task.run, .Relaxed) }
+            let .Ok(r) = reports.recv_timeout(100_000_000) else { continue }
+            match r.event {
+                .Contents(info) => std.sys.Stdio.write_out("$clear${info.name}  ${status.bytes(info.total)}\n")?
+                .Checking(percent) => if tty { std.sys.Stdio.write_out("${clear}checking what's already here  $percent%")? }
+                .Progress { status: st, note } => {
+                    let line = if note.is_empty() { status.line(st) } else { "waiting for peers  $note" }
+                    if tty {
+                        std.sys.Stdio.write_out("\r${status.fit(line, width())}\x1b[K")?
+                    } else if lines % 10 == 9 {
+                        std.sys.Stdio.write_out("$line\n")?
+                    }
+                    lines += 1
+                }
+                .Ended { finished, trouble, downloaded, uploaded } => {
+                    if !trouble.is_empty() {
+                        std.sys.Stdio.write_out(clear)?
+                        std.sys.Stdio.eprintln("torrent: $trouble")
+                        return 1
+                    }
+                    if finished && downloaded == 0 {
+                        std.sys.Stdio.write_out("${clear}already complete in ${task.options.dir}\n")?
+                        return 0
+                    }
+                    std.sys.Stdio.write_out("$clear${if finished { "done" } else { "stopped" }}  downloaded ${status.bytes(downloaded)}, uploaded ${status.bytes(uploaded)}\n")?
+                    return if finished { 0 } else { 130 }
+                }
+            }
         }
-        for _ in 0..std.num.clamp(std.tasks.Tasks.width() - 1, 1, MAX_WORKERS) {
-            tasks.push_linear(fork { storage.work(jobs, results, waker) })
-        }
-        defer join_all(move tasks)
-        defer std.tasks.scope_token().cancel()
-        defer jobs.close()
-        swarm.run(mut s, mut poll, listener, swarm.Links { news, jobs, results }, totals, signals, options)?
     }
-    let end = if std.sys.Stdio.is_tty(1) { "\r\x1b[K" } else { "" }
-    let down = status.bytes(s.downloaded)
-    let up = status.bytes(s.uploaded)
-    std.sys.Stdio.write_out("$end${if finished { "done" } else { "stopped" }}  downloaded $down, uploaded $up\n")?
-    // When seeding, `follow` has already told them that the download completed.
-    if finished { tell_all(t.trackers, now(us, totals, .Completed)) }
-    tell_all(t.trackers, now(us, totals, .Stopped))
-    finished
+}
+
+/// The terminal's width.
+priv fn width() -> u64 needs { std.sys.Tty } {
+    let out = std.os.from_raw(1)
+    let cols = try { std.sys.Tty.winsize(out)?.cols.to_u64() } catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move out)
+    if cols == 0 { 80 } else { cols }
 }
 
 priv fn list_files(t: metainfo.Torrent) needs { std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let .Some(info) = t.info else { fail Failed { why: "a magnet link doesn't say which files it has" } }
     let out = "${info.name}  ${status.bytes(info.total)}  ${metainfo.hex(t.info_hash)}\n"
-    for f in info.files { out.push("  ${f.path}  ${status.bytes(f.len)}\n") }
+    for i in 0..info.files.len() {
+        out.push_pad_start("${i + 1}", 4, std.text.Char(32))
+        out.push("  ${info.files[i].path}  ${status.bytes(info.files[i].len)}\n")
+    }
     std.sys.Stdio.write_out(out)?
-}
-
-/// `-BL0100-` and 12 random characters.
-priv fn new_peer_id(random: [u8]) -> [u8; 20] {
-    let id: [u8; 20] = b"-BL0100-............"
-    for i in 8..20 { id[i] = std.enc.hex_digit_lower(random[i].to_u64() % 16) }
-    id
-}
-
-/// Listens on `port` or one of the 9 after it. The descriptor is -1 if they're all taken.
-priv fn listen(port: u16) -> (i32, u16) needs { std.sys.Net } {
-    for i in 0..10 {
-        let p = port.to_u64() + i
-        if p == 0 || p > 65535 { continue }
-        let fd: i32 = try {
-            let l = std.sys.Net.listen(std.sys.SocketAddr.unspecified(p.to_u16()), std.sys.ListenOptions {})?
-            errdefer std.sys.Net.close_quiet(move l)
-            // Otherwise accepting would wait for the next caller and stop everything else.
-            std.sys.Net.set_nonblocking(l, true)?
-            std.os.into_raw(move l)
-        } catch { std.sys.IoError { .. } => -1 }
-        if fd >= 0 { return (fd, p.to_u16()) }
-    }
-    (-1, port)
-}
-
-priv fn close_listener(raw: i32) needs { std.sys.Net } {
-    if raw < 0 { return }
-    let fd = std.os.from_raw(raw)
-    std.sys.Net.close_quiet(move fd)
-}
-
-priv fn now(us: tracker.Announce, totals: swarm.Totals, event: tracker.Event) -> tracker.Announce {
-    tracker.Announce {
-        downloaded: totals.downloaded.load(.Relaxed), uploaded: totals.uploaded.load(.Relaxed),
-        left: totals.left.load(.Relaxed), event, ..us
-    }
-}
-
-/// A tracker's host and port. The rest of the address can hold a private key.
-priv fn short_name(url: str) -> str {
-    let parts = url.split("/")
-    parts.get_cloned(2) ?? url.clone()
-}
-
-/// Asks one tracker for peers again and again, until the scope is cancelled.
-priv fn follow(url: str, us: tracker.Announce, totals: swarm.Totals, news: std.sync.Channel<swarm.News>, waker: std.sys.Waker) needs { tracker.Access, std.tasks.Tasks } {
-    let event: tracker.Event = .Started
-    let was_complete = us.left == 0
-    let failures: u64 = 0
-    loop {
-        let wait: u64 = try {
-            let r = tracker.announce(url, now(us, totals, event), ANNOUNCE_TIMEOUT_MS)?
-            event = .None
-            failures = 0
-            let _ = news.try_send(if r.peers.is_empty() { .Trouble("${short_name(url)}: no peers yet") } else { .Peers(r.peers.clone()) })
-            r.interval
-        } catch {
-            // Dead trackers are common, so they're tried less and less often.
-            tracker.Refused { why } => {
-                let _ = news.try_send(.Trouble("${short_name(url)}: $why"))
-                failures = std.num.min(failures + 1, 10)
-                10 * failures * failures
-            }
-        }
-        waker.wake()
-        // Short sleeps, to tell the tracker soon after the download completes.
-        for _ in 0..wait / 5 {
-            let cancelled = try { std.tasks.sleep(std.time.seconds(5))?; false } catch { std.tasks.Cancelled {} => true }
-            if cancelled { return }
-            if !was_complete && totals.left.load(.Relaxed) == 0 {
-                was_complete = true
-                if event == .None { event = .Completed; break }
-            }
-        }
-    }
-}
-
-priv fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
-    tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
-}
-
-/// Announces to every tracker on the way out, without holding up the exit for long.
-priv fn tell_all(trackers: Vec<str>, us: tracker.Announce) needs { tracker.Access, std.tasks.Tasks } {
-    std.tasks.par_for(trackers) { url =>
-        let _ = try tracker.announce(url, us, GOODBYE_TIMEOUT_MS)
-    }
 }

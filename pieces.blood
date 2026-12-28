@@ -70,10 +70,16 @@ pub struct Pieces {
     checking: Vec<Checking>
     /// Used piece buffers, kept to save allocating and clearing new ones.
     spare: Vec<std.bytes.Bytes>
-    /// Pieces we neither have nor started.
+    /// One bit for each piece we still want, in the order of `have`.
+    need: Vec<u8>
+    /// Wanted pieces we neither have nor started.
     untouched: u64
-    /// Bytes in the pieces we don't have.
+    /// Bytes in the wanted pieces we don't have.
     left: u64
+    /// Bytes in all the pieces we don't have.
+    missing: u64
+    /// Take the first missing piece next, not the rarest.
+    in_order: bool
 }
 
 const GOT: u8 = 255
@@ -87,16 +93,20 @@ const MISSING: u8 = 0
 const ACTIVE: u8 = 1
 const DONE: u8 = 2
 const CHECKING: u8 = 3
+/// Not wanted.
+const SKIPPED: u8 = 4
 const MAX_SPARE: u64 = 16
 
 pub fn new(piece_len: u64, total: u64) -> Pieces {
     let count = (total + piece_len - 1) / piece_len
+    let need: Vec<u8> = Vec.filled((count + 7) / 8, 0)
+    for i in 0..count { set_bit(mut need, i) }
     Pieces {
         piece_len, total,
         have: Vec.filled((count + 7) / 8, 0),
         state: Vec.filled(count, MISSING),
         peers_with: Vec.filled(count, 0),
-        active: [], checking: [], spare: [], untouched: count, left: total,
+        active: [], checking: [], spare: [], need, untouched: count, left: total, missing: total, in_order: false,
     }
 }
 
@@ -107,16 +117,40 @@ pub fn set_bit(mut bits: Vec<u8>, i: u64) {
     bits[i / 8] |= one << (7 - i % 8).to_u8()
 }
 
+priv fn clear_bit(mut bits: Vec<u8>, i: u64) {
+    let one: u8 = 1
+    bits[i / 8] &= ~(one << (7 - i % 8).to_u8())
+}
+
 pub fn Pieces.count(p: Pieces) -> u64 { p.state.len() }
 pub fn Pieces.size_of(p: Pieces, piece: u64) -> u64 { std.num.min(p.piece_len, p.total - piece * p.piece_len) }
 pub fn Pieces.is_done(p: Pieces, piece: u64) -> bool { p.state[piece] == DONE }
 
 /// Marks a piece as on disk.
 pub fn Pieces.mark_done(mut p: Pieces, piece: u64) {
-    if p.state[piece] == MISSING { p.untouched -= 1 }
+    if p.state[piece] == MISSING {
+        p.untouched -= 1
+        p.left -= p.size_of(piece)
+    }
     p.state[piece] = DONE
     set_bit(mut p.have, piece)
+    clear_bit(mut p.need, piece)
+    p.missing -= p.size_of(piece)
+}
+
+/// Leaves out a piece none of the wanted files needs. For a fresh `Pieces` only.
+pub fn Pieces.skip(mut p: Pieces, piece: u64) {
+    p.state[piece] = SKIPPED
+    p.untouched -= 1
     p.left -= p.size_of(piece)
+    clear_bit(mut p.need, piece)
+}
+
+/// Bytes in all the wanted pieces.
+pub fn Pieces.wanted(p: Pieces) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.count() { if p.state[i] != SKIPPED { n += p.size_of(i) } }
+    n
 }
 
 /// Counts a peer's pieces in (`joined`) or out.
@@ -126,10 +160,10 @@ pub fn Pieces.count_peer(mut p: Pieces, bits: [u8], joined: bool) {
     }
 }
 
-/// Whether a peer with these pieces has one we don't.
+/// Whether a peer with these pieces has one we want.
 pub fn Pieces.wants_from(p: Pieces, bits: [u8]) -> bool {
-    for i in 0..std.num.min(bits.len(), p.have.len()) {
-        if bits[i] & ~p.have[i] != 0 { return true }
+    for i in 0..std.num.min(bits.len(), p.need.len()) {
+        if bits[i] & p.need[i] != 0 { return true }
     }
     false
 }
@@ -143,7 +177,7 @@ pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, mut rng: std.rand
         if p.free_block(k) is .Some(b) { return .Some(p.ask(k, b)) }
     }
     if p.untouched > 0 {
-        let .Some(piece) = p.rarest(bits, mut rng) else { return .None }
+        let .Some(piece) = (if p.in_order { p.first(bits) } else { p.rarest(bits, mut rng) }) else { return .None }
         let size = p.size_of(piece)
         let blocks = (size + torrent.metainfo.BLOCK - 1) / torrent.metainfo.BLOCK
         p.state[piece] = ACTIVE
@@ -214,6 +248,11 @@ priv fn Pieces.rarest(p: Pieces, bits: [u8], mut rng: std.rand.Rng) -> Option<u6
     best
 }
 
+priv fn Pieces.first(p: Pieces, bits: [u8]) -> Option<u64> {
+    for i in 0..p.count() { if p.state[i] == MISSING && has_bit(bits, i) { return .Some(i) } }
+    .None
+}
+
 priv fn Pieces.find_active(p: Pieces, piece: u64) -> Option<u64> {
     for k in 0..p.active.len() { if p.active[k].piece == piece { return .Some(k) } }
     .None
@@ -278,6 +317,96 @@ pub fn Pieces.settle(mut p: Pieces, piece: u64, good: bool, move data: std.bytes
     if good { p.mark_done(piece) }
     if data.len() == p.piece_len && p.spare.len() < MAX_SPARE { p.spare.push(data) }
     senders
+}
+
+const PARTIAL: [u8; 8] = b"BLDPART1"
+
+/// The unfinished pieces, to go on with after a restart: for each its number, a byte for each
+/// block that says whether we have it, and those blocks. Empty if there are none.
+pub fn Pieces.save_partial(p: Pieces) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for a in p.active {
+        if a.left == a.blocks.len() { continue }
+        if out.is_empty() { out.push_bytes(PARTIAL) }
+        out.push_u32_be(a.piece.to_u32())
+        for b in a.blocks { out.push_byte(if b == GOT { 1 } else { 0 }) }
+        for i in 0..a.blocks.len() {
+            let start = i * torrent.metainfo.BLOCK
+            if a.blocks[i] == GOT { out.push_bytes(a.data.view_range(start, std.num.min(start + torrent.metainfo.BLOCK, a.data.len()))) }
+        }
+    }
+    out
+}
+
+/// Takes back what `save_partial` wrote. It stops at the first thing that doesn't fit. Wrong
+/// data does no harm: a piece's hash is checked once it's complete.
+pub fn Pieces.load_partial(mut p: Pieces, d: [u8]) {
+    let r = std.bytes.Reader.new(d)
+    let .Some(mark) = r.take(8) else { return }
+    if !torrent.wire.same(mark, PARTIAL) { return }
+    while r.u32_be() is .Some(number) {
+        let piece = number.to_u64()
+        if piece >= p.count() { return }
+        let size = p.size_of(piece)
+        let count = (size + torrent.metainfo.BLOCK - 1) / torrent.metainfo.BLOCK
+        let .Some(got) = r.take(count) else { return }
+        let a = Active { piece, data: std.bytes.Bytes.zeroed(size), blocks: Vec.filled(count, 0), first_free: 0, left: count, senders: [] }
+        for i in 0..count {
+            if got[i] != 1 { continue }
+            let start = i * torrent.metainfo.BLOCK
+            let end = std.num.min(start + torrent.metainfo.BLOCK, size)
+            let .Some(block) = r.take(end - start) else { return }
+            let room = a.data.slice_mut(start, end)
+            let _ = room.copy_from(block)
+            a.blocks[i] = GOT
+            a.left -= 1
+        }
+        // It may have been finished or left out since.
+        if p.state[piece] == MISSING && a.left > 0 && a.left < count {
+            p.state[piece] = ACTIVE
+            p.untouched -= 1
+            p.active.push(a)
+        }
+    }
+}
+
+test "unfinished pieces are taken back" {
+    let p = new(40000, 100000)
+    let rng = std.rand.seeded(1)
+    let none = Requests.new()
+    let .Some(b) = p.next(b"\xe0", none, mut rng) else { fail std.NotFound {} }
+    let block: Vec<u8> = Vec.filled(b.len, 5)
+    assert p.save_partial().is_empty()
+    assert p.store(b.piece, b.begin, block, 1) is .Kept { .. }
+    let saved = p.save_partial()
+    let q = new(40000, 100000)
+    q.load_partial(saved)
+    assert q.active.len() == 1 && q.untouched == 2 && q.active[0].left == p.active[0].left
+    let .Some(next) = q.next(b"\xe0", none, mut rng) else { fail std.NotFound {} }
+    assert next.piece == b.piece && next.begin != b.begin
+    assert torrent.wire.same(q.save_partial(), saved)
+    let cut = new(40000, 100000)
+    cut.load_partial(saved.view_range(0, saved.len() - 1))
+    assert cut.active.is_empty() && cut.untouched == 3
+    let other = new(40000, 100000)
+    other.mark_done(b.piece)
+    other.load_partial(saved)
+    assert other.active.is_empty()
+}
+
+test "skipped pieces aren't asked for, and pieces can come in order" {
+    let p = new(16384, 16384 * 4)
+    let rng = std.rand.seeded(3)
+    let none = Requests.new()
+    p.skip(0)
+    p.skip(2)
+    p.in_order = true
+    assert p.left == 32768 && p.wanted() == 32768 && !p.wants_from(b"\xa0") && p.wants_from(b"\x40")
+    let .Some(a) = p.next(b"\xf0", none, mut rng) else { fail std.NotFound {} }
+    let .Some(b) = p.next(b"\xf0", none, mut rng) else { fail std.NotFound {} }
+    assert a.piece == 1 && b.piece == 3
+    p.mark_done(0)
+    assert p.left == 32768 && p.missing == 16384 * 3
 }
 
 test "the rarest piece comes first, and started pieces are finished" {

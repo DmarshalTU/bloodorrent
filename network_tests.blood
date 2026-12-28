@@ -1,0 +1,255 @@
+/// Whole downloads between clients on this machine, over real sockets and files.
+namespace torrent.network_tests
+
+const PIECE: u64 = 65_536
+const MB: u64 = 1_048_576
+
+/// Writes files filled with noise under `dir`, and returns the torrent for them.
+priv fn make(dir: str, files: Vec<(str, u64)>) -> torrent.metainfo.Torrent needs { std.sys.Fs } fails { std.sys.IoError, torrent.metainfo.Invalid } {
+    let rng = std.rand.seeded(files.len())
+    let all = std.bytes.Bytes.new()
+    let list = ""
+    for (name, len) in files {
+        let start = all.len()
+        while all.len() < start + len { all.push_u64_le(rng.next()) }
+        all.truncate(start + len)
+        std.sys.Fs.make_dir_all("$dir/data")?
+        std.sys.Fs.write("$dir/data/$name", all.view_range(start, start + len).to_vec())?
+        list.push("d6:lengthi${len}e4:pathl${name.len()}:${name}ee")
+    }
+    let hashes = std.bytes.Bytes.new()
+    for p in 0..(all.len() + PIECE - 1) / PIECE {
+        hashes.push_bytes(std.crypto.sha1(all.view_range(p * PIECE, std.num.min((p + 1) * PIECE, all.len()))))
+    }
+    let d = std.bytes.Bytes.new()
+    d.push_str("d4:infod5:filesl${list}e4:name4:data12:piece lengthi${PIECE}e6:pieces${hashes.len()}:")
+    d.push_bytes(hashes)
+    d.push_str("ee")
+    torrent.metainfo.parse(d)?
+}
+
+priv fn task(t: torrent.metainfo.Torrent, dir: str, port: u16, peer: u16) -> torrent.session.Task {
+    let with = t.clone()
+    // The seeder takes the first free port from its own, which is nearly always the first.
+    if peer != 0 { for i in 0..4 { with.peers.push(std.sys.SocketAddr.localhost(peer + i.to_u16())) } }
+    torrent.session.Task {
+        id: 0, run: 1, torrent: with, port, use_dht: false, dht_cache: "",
+        options: torrent.swarm.Options {
+            dir: dir.clone(), saved: torrent.saved.prefix("$dir/state", t.info_hash), seed: peer == 0, max_peers: 50, in_order: false, only: [],
+        },
+    }
+}
+
+struct End { finished: bool, trouble: str, downloaded: u64, uploaded: u64 }
+
+/// Runs `get` until it ends or `seconds` pass.
+priv fn finish(get: torrent.session.Task, down: u64, seconds: u64) -> End needs { torrent.session.Access } {
+    let reports: std.sync.Channel<torrent.swarm.Report> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move reports)
+    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let limit = torrent.limiter.new(down)
+    let open = torrent.limiter.new(0)
+    scope {
+        let job = fork { torrent.session.run(get, reports, stop, limit, open) }
+        defer std.tasks.Task.join_ok(move job)
+        let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+        loop {
+            if std.sys.Clock.now() > deadline { stop.store(1, .Relaxed) }
+            let .Ok(r) = reports.recv_timeout(20_000_000) else { continue }
+            if r.event is .Ended { finished, trouble, downloaded, uploaded } { return End { finished, trouble: trouble.clone(), downloaded, uploaded } }
+        }
+    }
+}
+
+/// Runs `get` while `seed` runs.
+priv fn from_seeder(seed: torrent.session.Task, get: torrent.session.Task, down: u64, seconds: u64) -> End needs { torrent.session.Access } {
+    let reports: std.sync.Channel<torrent.swarm.Report> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move reports)
+    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let open = torrent.limiter.new(0)
+    scope {
+        let job = fork { torrent.session.run(seed, reports, stop, open, open) }
+        defer std.tasks.Task.join_ok(move job)
+        defer stop.store(1, .Relaxed)
+        // Its first progress report means that it's listening.
+        while reports.recv_timeout(5_000_000_000) is .Ok(r) { if r.event is .Progress { .. } { break } }
+        finish(get, down, seconds)
+    }
+}
+
+priv fn same_file(a: str, b: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    torrent.wire.same(std.sys.Fs.read("$a/data/$name")?, std.sys.Fs.read("$b/data/$name")?)
+}
+
+test "a torrent of several files arrives whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("torrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        let t = make(a, [("one", 3 * MB + 5), ("empty", 0), ("two", 70_001)])?
+        let end = from_seeder(task(t, a, 21000, 0), task(t, b, 21010, 21000), 0, 20)
+        assert end.finished && end.trouble == ""
+        assert same_file(a, b, "one")? && same_file(a, b, "two")? && std.sys.Fs.exists("$b/data/empty")?
+        // Once more finds that everything's there.
+        let again = finish(task(t, b, 21010, 21000), 0, 5)
+        assert again.finished && again.downloaded == 0
+    }
+}
+
+test "a magnet link gets the file list from a peer, and keeps it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("torrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        // Enough pieces that the info dictionary takes more than one message.
+        let t = make(a, [("big", 70 * MB)])?
+        let magnet = torrent.metainfo.parse_magnet("magnet:?xt=urn:btih:${torrent.metainfo.hex(t.info_hash)}")?
+        let end = from_seeder(task(t, a, 21100, 0), task(magnet, b, 21110, 21100), 0, 30)
+        assert end.finished && same_file(a, b, "big")?
+        assert torrent.saved.info("$b/state", t.info_hash) is .Some(_)
+    }
+}
+
+test "a stopped download goes on where it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("torrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        let t = make(a, [("one", 8 * MB)])?
+        let first = from_seeder(task(t, a, 21200, 0), task(t, b, 21210, 21200), 2 * MB, 2)
+        assert !first.finished && first.trouble == ""
+        // The limit holds: about 4 MB in 2 seconds.
+        assert first.downloaded > 2 * MB && first.downloaded < 6 * MB
+        let second = from_seeder(task(t, a, 21200, 0), task(t, b, 21210, 21200), 0, 20)
+        assert second.finished && same_file(a, b, "one")?
+        // Only what was on its way when it stopped comes twice.
+        assert first.downloaded + second.downloaded < 8 * MB + MB / 2
+    }
+}
+
+test "only the chosen files are downloaded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("torrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        let t = make(a, [("one", 2 * MB + 7), ("two", MB + 9), ("three", 2 * MB)])?
+        let some = task(t, b, 21310, 21300)
+        some.options.only = [torrent.metainfo.Range { first: 2, last: 2 }]
+        some.options.in_order = true
+        let end = from_seeder(task(t, a, 21300, 0), some, 0, 20)
+        assert end.finished && same_file(a, b, "two")? && end.downloaded < MB + 4 * PIECE
+        assert !std.sys.Fs.exists("$b/data/one")? && !std.sys.Fs.exists("$b/data/three")?
+        let rest = from_seeder(task(t, a, 21300, 0), task(t, b, 21310, 21300), 0, 20)
+        assert rest.finished && same_file(a, b, "one")? && same_file(a, b, "two")? && same_file(a, b, "three")?
+    }
+}
+
+/// A peer that says it has everything and sends rubbish. Returns how many blocks it sent.
+priv fn send_rubbish(t: torrent.metainfo.Torrent, port: u16, pieces: u64) -> u64 needs { std.sys.Net } {
+    let sent: u64 = 0
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let input = std.bytes.Bytes.new()
+        while input.len() < torrent.wire.HANDSHAKE { if std.sys.Net.recv_upto(fd, mut input, 4096)? == 0 { return 0 } }
+        input.consume(torrent.wire.HANDSHAKE)
+        let out = std.bytes.Bytes.new()
+        torrent.wire.push_handshake(mut out, t.info_hash, b"-XX0000-rubbishpeer!")
+        let bits: Vec<u8> = Vec.filled((pieces + 7) / 8, 0)
+        for i in 0..pieces { torrent.pieces.set_bit(mut bits, i) }
+        torrent.wire.push_bitfield(mut out, bits)
+        torrent.wire.push_choke(mut out, false)
+        std.sys.Net.send(fd, out)?
+        let rubbish: Vec<u8> = Vec.filled(torrent.metainfo.BLOCK, 0xee)
+        loop {
+            while torrent.wire.next(input, 0)? is .Some((msg, end)) {
+                if msg is .Request(b) {
+                    out.clear()
+                    torrent.wire.push_piece_head(mut out, b)
+                    out.push_bytes(rubbish.view_of()[..b.len])
+                    std.sys.Net.send(fd, out)?
+                    sent += 1
+                }
+                input.consume(end)
+            }
+            if std.sys.Net.recv_upto(fd, mut input, 65536)? == 0 { return sent }
+        }
+    } catch {
+        std.sys.IoError { .. } => sent
+        torrent.wire.Broken {} => sent
+    }
+}
+
+test "rubbish from a peer is never kept, and the peer is dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("torrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        let t = make(a, [("one", 4 * MB)])?
+        let (sent, end) = scope {
+            let bad = fork { send_rubbish(t, 21400, 64) }
+            let alone = finish(task(t, b, 21410, 21400), 0, 3)
+            (std.tasks.Task.join_ok(move bad), alone)
+        }
+        assert sent > 0 && !end.finished
+        let good = from_seeder(task(t, a, 21450, 0), task(t, b, 21410, 21450), 0, 20)
+        assert good.finished && same_file(a, b, "one")?
+    }
+}
+
+/// Answers UDP announces with one peer until `done` is set. The first datagram is lost.
+priv fn track(port: u16, peer: u16, done: std.sync.Atomic<u64>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let announces: u64 = 0
+    try {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let input = std.bytes.Bytes.new()
+        let seen: u64 = 0
+        while done.load(.Relaxed) == 0 {
+            input.clear()
+            let from = try { std.sys.Net.recv_from(fd, mut input, 2048)?.addr } catch {
+                std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(5)); continue }
+            }
+            seen += 1
+            if seen == 1 || input.len() < 16 { continue }
+            let out = std.bytes.Bytes.new()
+            out.push_bytes(input.view_range(8, 16))
+            if input.len() == 16 {
+                out.push_u64_be(77)
+            } else {
+                announces += 1
+                out.push_u32_be(60)
+                out.push_u64_be(1)
+                out.push_u32_be(0x7f00_0001)
+                out.push_u16_be(peer)
+            }
+            let _ = std.sys.Net.send_to(fd, from, out)?
+        }
+        announces
+    } catch { std.sys.IoError { .. } => announces }
+}
+
+test "a UDP tracker gives peers, even if a datagram is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("torrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        let t = make(a, [("one", MB)])?
+        let get = task(t, b, 21510, 1)
+        get.torrent.peers = []
+        get.torrent.trackers = ["udp://127.0.0.1:21590/announce"]
+        let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let (announces, end) = scope {
+            let tracker = fork { track(21590, 21500, done) }
+            let end = from_seeder(task(t, a, 21500, 0), get, 0, 20)
+            done.store(1, .Relaxed)
+            (std.tasks.Task.join_ok(move tracker), end)
+        }
+        assert end.finished && same_file(a, b, "one")?
+        // Started, completed and stopped.
+        assert announces == 3
+    }
+}

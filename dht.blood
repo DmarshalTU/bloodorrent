@@ -41,12 +41,18 @@ const ANNOUNCE_TO: u64 = 8
 const PAUSE: u64 = 180
 const PAUSE_EMPTY: u64 = 15
 
-pub bundle Access = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+/// Bytes in a saved node: its id, address and port.
+const SAVED: u64 = 26
+const MAX_SAVED: u64 = 100
+
+pub bundle Access = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 
 /// Searches again and again until the scope is cancelled, sending the peers it finds to `news`.
 /// `port` is where we take connections, or 0 if we don't.
-pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, news: std.sync.Channel<torrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } {
+pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: std.sync.Channel<torrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } {
     let s = Search { us, target: info_hash, nodes: [], next_query: 0, peers: 0 }
+    // Without a cache, the well-known nodes are asked.
+    if (try std.sys.Fs.read(cache)).ok() is .Some(d) { take_nodes(mut s, d) }
     loop {
         s.peers = 0
         let trouble = try { search(mut s, port, news, waker)?; "" } catch {
@@ -63,6 +69,8 @@ pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, news: std.sync.Chann
         }
         // The nodes that answered are where the next search starts.
         s.nodes.retain { n => n.state == .Answered }
+        // It only saves time, so failing to write it doesn't matter.
+        if answered > 0 { let _ = try std.sys.Fs.write_atomic(cache, saved(s)) }
         for n in mut s.nodes { n.state = .New }
         let pause = if s.peers == 0 { PAUSE_EMPTY } else { PAUSE }
         let cancelled = try { std.tasks.sleep(std.time.seconds(pause.to_i64()))?; false } catch { std.tasks.Cancelled {} => true }
@@ -197,11 +205,7 @@ priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.s
     }
     if torrent.bencode.find(d, r, b"nodes")? is .Some(at) {
         let list = torrent.bencode.text(d, at)?
-        for i in 0..list.len() / 26 {
-            let found: Vec<std.sys.SocketAddr> = []
-            torrent.wire.push_peers(mut found, list[i * 26 + 20..i * 26 + 26])
-            if !found.is_empty() { remember(mut s, torrent.metainfo.hash_at(list, i * 26), found[0]) }
-        }
+        take_nodes(mut s, list)
     }
     if torrent.bencode.find(d, r, b"values")? is .Some(at) {
         for v in torrent.bencode.items(d, at)? {
@@ -211,6 +215,29 @@ priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.s
         }
     }
     peers
+}
+
+/// Remembers nodes from their compact form, which is also how they're saved.
+priv fn take_nodes(mut s: Search, list: [u8]) {
+    for i in 0..list.len() / SAVED {
+        let at = i * SAVED
+        let found: Vec<std.sys.SocketAddr> = []
+        torrent.wire.push_peers(mut found, list[at + 20..at + SAVED])
+        if !found.is_empty() { remember(mut s, torrent.metainfo.hash_at(list, at), found[0]) }
+    }
+}
+
+priv fn saved(s: Search) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for n in s.nodes {
+        if out.len() >= MAX_SAVED * SAVED { break }
+        if n.addr is .V4 { ip, port } {
+            out.push_bytes(n.id)
+            out.push_u32_be(ip.bits())
+            out.push_u16_be(port)
+        }
+    }
+    out
 }
 
 /// Puts a node in its place by distance, if it's new and close enough.
@@ -248,6 +275,9 @@ test "nodes are kept by distance, once each" {
         remember(mut s, id_of(first), std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, last]), 1))
     }
     assert s.nodes.len() == 3
+    let copy = sample()
+    take_nodes(mut copy, saved(s))
+    assert copy.nodes.len() == 3 && copy.nodes[1].addr == s.nodes[1].addr
     assert s.nodes[0].id[0] == 0x81 && s.nodes[1].id[0] == 0xc0 && s.nodes[2].id[0] == 0x00
 }
 
