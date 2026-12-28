@@ -30,6 +30,7 @@ curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/DmarshalTU/bloodorrent && cd bloodorrent
+blood pkg fetch
 mkdir -p ~/.local/bin && blood build -o ~/.local/bin/bloodorrent
 ```
 
