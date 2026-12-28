@@ -57,6 +57,16 @@ priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop:
     defer std.sync.Channel.release(move results)
     let links = torrent.swarm.Links { id: t.id, news, jobs, results, reports, totals, stop, run: t.run, down, up }
 
+    // Two sessions of one torrent would write over each other's files.
+    let lock_path = "${t.options.saved}.lock"
+    std.sys.Fs.make_dir_all(std.path.parent(lock_path) ?? ".")?
+    let lock = std.sys.Fs.open(lock_path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => fail torrent.metainfo.Invalid { why: "this torrent is already running in another window" }
+        e => fail e
+    }
+
     let random = std.sys.Random.bytes(20)?
     let dice = std.bytes.Reader.new(random)
     let peer_id = new_peer_id(random)
@@ -84,9 +94,15 @@ priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop:
     let node_id = std.crypto.sha1(random)
     let open_port: u16 = if listener < 0 { 0 } else { port }
 
+    let answered: Vec<std.sync.Atomic<bool>> = []
+    for _ in t.torrent.trackers { answered.push(std.sync.Atomic.new(false)) }
+
     let finished = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for url in t.torrent.trackers { tasks.push_linear(fork { follow(url, us, totals, news, waker) }) }
+        for i in 0..t.torrent.trackers.len() {
+            if !torrent.tracker.is_supported(t.torrent.trackers[i]) { continue }
+            tasks.push_linear(fork { follow(t.torrent.trackers[i], us, totals, answered[i], news, waker) })
+        }
         // Private torrents only allow peers from their own trackers.
         if t.use_dht && !private {
             tasks.push_linear(fork { torrent.dht.follow(us.info_hash, node_id, open_port, t.dht_cache, news, waker) })
@@ -102,8 +118,11 @@ priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop:
     torrent.swarm.save(s, t.options)?
     let last = now(us, totals, .Stopped)
     // When seeding, `follow` has already told them that the download completed.
-    if finished && last.left == 0 { tell_all(t.torrent.trackers, now(us, totals, .Completed)) }
-    tell_all(t.torrent.trackers, last)
+    // Those that never answered don't know about us.
+    let known: Vec<str> = []
+    for i in 0..answered.len() { if has_answered(answered[i]) { known.push(t.torrent.trackers[i].clone()) } }
+    if finished && last.left == 0 { tell_all(known, now(us, totals, .Completed)) }
+    tell_all(known, last)
     .Ended { finished, trouble: "", downloaded: s.downloaded, uploaded: s.uploaded }
 }
 
@@ -151,7 +170,7 @@ priv fn short_name(url: str) -> str {
 }
 
 /// Asks one tracker for peers again and again, until the scope is cancelled.
-priv fn follow(url: str, us: torrent.tracker.Announce, totals: torrent.swarm.Totals, news: std.sync.Channel<torrent.swarm.News>, waker: std.sys.Waker) needs { torrent.tracker.Access, std.tasks.Tasks } {
+priv fn follow(url: str, us: torrent.tracker.Announce, totals: torrent.swarm.Totals, answered: std.sync.Atomic<bool>, news: std.sync.Channel<torrent.swarm.News>, waker: std.sys.Waker) needs { torrent.tracker.Access, std.tasks.Tasks } {
     let event: torrent.tracker.Event = .Started
     let was_complete = us.left == 0
     let failures: u64 = 0
@@ -160,6 +179,7 @@ priv fn follow(url: str, us: torrent.tracker.Announce, totals: torrent.swarm.Tot
             let r = torrent.tracker.announce(url, now(us, totals, event), ANNOUNCE_TIMEOUT_MS)?
             event = .None
             failures = 0
+            answered.store(true, .Relaxed)
             let _ = news.try_send(if r.peers.is_empty() { .Trouble("${short_name(url)}: no peers yet") } else { .Peers(r.peers.clone()) })
             r.interval
         } catch {
@@ -182,6 +202,8 @@ priv fn follow(url: str, us: torrent.tracker.Announce, totals: torrent.swarm.Tot
         }
     }
 }
+
+priv fn has_answered(a: std.sync.Atomic<bool>) -> bool { a.load(.Relaxed) }
 
 priv fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
     tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }

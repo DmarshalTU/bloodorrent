@@ -35,7 +35,7 @@ pub fn duration(seconds: u64) -> str {
 }
 
 /// Percent with one decimal, rounded down so that 100 means finished.
-priv fn percent(done: u64, total: u64) -> str {
+pub fn percent(done: u64, total: u64) -> str {
     let tenths = (done.to_f64() / total.to_f64() * 1000.0).to_u64()
     if done < total { tenths = std.num.min(tenths, 999) }
     "${tenths / 10}.${tenths % 10}%"

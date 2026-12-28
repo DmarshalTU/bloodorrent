@@ -56,7 +56,20 @@ pub fn parse(text: str) -> Option<u64> {
     if n >= 0.0 && n < 1000000000000.0 { .Some((n * scale).to_u64()) } else { .None }
 }
 
+/// A speed as `parse` reads it, with two decimals at most.
+pub fn text(rate: u64) -> str {
+    if rate >= 1048576 { short(rate, 1048576.0, "M") } else if rate >= 1024 { short(rate, 1024.0, "K") } else { "$rate" }
+}
+
+priv fn short(rate: u64, size: f64, unit: str) -> str {
+    let s = ""
+    s.push_f64_trimmed(rate.to_f64() / size, 2)
+    s.push(unit)
+    s
+}
+
 test "speeds are read" {
+    assert text(0) == "0" && text(512000) == "500K" && text(2097152) == "2M" && text(1572864) == "1.5M"
     assert parse("500K") == .Some(512000) && parse("1.5m") == .Some(1572864) && parse("42") == .Some(42) && parse("0") == .Some(0)
     assert parse("fast") is .None && parse("-1") is .None && parse("") is .None
 }

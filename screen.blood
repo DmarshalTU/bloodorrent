@@ -1,0 +1,306 @@
+/// The full-screen view: draws `torrent.view.State`, and runs the torrents behind it.
+namespace torrent.screen
+
+/// What the other threads send to the screen.
+pub enum Msg { Report(torrent.swarm.Report) }
+
+/// How new torrents are added and run.
+pub struct Config {
+    folder: str
+    dir: str
+    port: u16
+    max_peers: u64
+    use_dht: bool
+    seed: bool
+    in_order: bool
+}
+
+/// How many torrents run at once; the rest wait for their turn.
+const MAX_RUNNING: u64 = 12
+const BAR_WIDTH: u16 = 24
+
+pub bundle Access = {
+    torrent.session.Access, std.sys.Env, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+}
+
+// Drawing. The colours are the terminal's own 16, so the view follows its theme.
+
+priv fn accent() -> tui.Color { tui.Color.ansi(4) }
+priv fn good() -> tui.Color { tui.Color.ansi(2) }
+priv fn bad() -> tui.Color { tui.Color.ansi(1) }
+
+pub fn draw(mut s: torrent.view.State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        let (down, up) = s.rates()
+        v.row(tui.Box { width: .Fill, padding: tui.Insets { left: 1, right: 1 } }) { mut v =>
+            v.text("Torrents", tui.TextOptions { bold: true, foreground: accent(), width: .Fill })
+            v.text("\u{2193} ${torrent.status.bytes(down)}/s${limit(s.down)}   \u{2191} ${torrent.status.bytes(up)}/s${limit(s.up)}")
+        }
+        v.text("")
+        if s.rows.is_empty() {
+            v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets { left: 1 } }) { mut v =>
+                v.text("No torrents yet. Press a, or paste a magnet link or the path of a .torrent file.", tui.TextOptions { wrap: true, width: .Fill })
+            }
+        } else {
+            v.scroll("list", tui.Scroll { width: .Fill, height: .Fill, offset_y: s.scroll().to_u32(), scrollbar: false }) { mut v =>
+                for i in 0..s.rows.len() { v.indexed(i) { mut v => draw_row(s.rows[i], i == s.cursor, mut v) } }
+            }
+        }
+        v.text("")
+        v.row(tui.Box { width: .Fill, padding: tui.Insets { left: 1 } }) { mut v =>
+            if s.message.is_empty() {
+                v.text("a add  space pause  enter files  s seed  o in order  l limits  d remove  q quit", tui.TextOptions { dim: true, width: .Fill })
+            } else {
+                v.text_untrusted(s.message, tui.TextOptions { width: .Fill, foreground: accent() })
+            }
+        }
+        draw_modal(mut s, mut v)
+    }
+}
+
+priv fn limit(rate: u64) -> str { if rate == 0 { "" } else { " of ${torrent.limiter.text(rate)}" } }
+
+priv fn draw_row(r: torrent.view.Row, selected: bool, mut v: tui.View<Msg>) {
+    v.row(tui.Box { width: .Fill, height: .Fixed(torrent.view.ROW_HEIGHT.to_u16()) }) { mut v =>
+        v.col(tui.Box { width: .Fixed(2) }) { mut v =>
+            for _ in 0..2 { v.text(if selected { "\u{258d}" } else { " " }, tui.TextOptions { foreground: accent() }) }
+        }
+        v.col(tui.Box { width: .Fill, padding: tui.Insets { right: 1 } }) { mut v =>
+            v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+                v.text_untrusted(r.entry.name, tui.TextOptions { width: .Fill, bold: selected })
+                let colour = if !r.trouble.is_empty() { bad() } else if r.permille() == 1000 { good() } else { tui.Color.default() }
+                v.text_untrusted(r.doing(), tui.TextOptions { foreground: colour })
+            }
+            v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+                v.progress(tui.ProgressOptions {
+                    width: .Fixed(BAR_WIDTH), permille: r.permille().to_u16(),
+                    foreground: if r.permille() == 1000 { good() } else { accent() }, track_color: tui.Color.ansi(8),
+                })
+                v.text(r.details(), tui.TextOptions { dim: true, width: .Fill })
+            }
+        }
+    }
+}
+
+priv fn draw_modal(mut s: torrent.view.State, mut v: tui.View<Msg>) {
+    let frame = tui.Overlay { width: .Percent(80), max_width: 90, border: .Rounded, border_color: accent(), padding: tui.Insets { left: 1, right: 1 } }
+    match s.modal {
+        .None => {}
+        .Add => tui.kit.modal(mut v, "add", "Add a torrent", frame) { mut v =>
+            tui.text_input(mut v, "text", mut s.input, "magnet link or path of a .torrent file")
+            v.text("enter adds it  esc cancels", tui.TextOptions { dim: true })
+        }
+        .Limits => tui.kit.modal(mut v, "limits", "Speed limits: download, then upload", frame) { mut v =>
+            tui.text_input(mut v, "text", mut s.input, "2M 500K")
+            v.text("0 is no limit  enter sets them  esc cancels", tui.TextOptions { dim: true })
+        }
+        .Remove { id } => {
+            let name = if s.find(id) is .Some(i) { s.rows[i].entry.name.clone() } else { "" }
+            tui.kit.modal(mut v, "remove", "Remove this torrent from the list?", frame) { mut v =>
+                v.text_untrusted(name, tui.TextOptions { width: .Fill })
+                v.text("The downloaded files stay.", tui.TextOptions { width: .Fill })
+                v.text("enter removes it  esc cancels", tui.TextOptions { dim: true })
+            }
+        }
+        .Files { id, cursor, chosen } => {
+            let .Some(i) = s.find(id) else { return }
+            // As many as fit, with the cursor among them.
+            let room = std.num.clamp(if s.height > 10 { s.height - 10 } else { 0 }, 1, chosen.len())
+            let first = if cursor >= room { cursor + 1 - room } else { 0 }
+            tui.kit.modal(mut v, "files", "Files to download", frame) { mut v =>
+                for k in first..first + room {
+                    let f = s.rows[i].files.view_of()[k..k + 1]
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+                        v.text(if k == cursor { "\u{258d}" } else { " " }, tui.TextOptions { foreground: accent() })
+                        v.text(if chosen[k] { "[x]" } else { "[ ]" })
+                        v.text_untrusted(f[0].path, tui.TextOptions { width: .Fill, cut: .Middle, bold: k == cursor })
+                        v.text(torrent.status.bytes(f[0].len), tui.TextOptions { dim: true })
+                    }
+                }
+                v.text("space chooses  a all or none  enter downloads them  esc cancels", tui.TextOptions { dim: true })
+            }
+        }
+    }
+}
+
+// Running
+
+/// Shows the view until the user quits. `sources` are added to the list first.
+pub fn run(c: Config, sources: Vec<str>, down: u64, up: u64) -> u8 needs { Access } fails { std.sys.IoError, torrent.metainfo.Invalid } {
+    std.sys.Fs.make_dir_all(c.folder)?
+    // Two views would overwrite each other's list.
+    let lock = std.sys.Fs.open(std.path.join(c.folder, "list.lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => fail torrent.metainfo.Invalid { why: "the view is already open in another window" }
+        e => fail e
+    }
+    let kept = torrent.saved.read(c.folder)?
+    if down != 0 { kept.down = down }
+    if up != 0 { kept.up = up }
+    let state = torrent.view.new(kept)
+    for i in 0..state.rows.len() {
+        let t = state.rows[i].entry.torrent(c.folder)?
+        if t.info is .Some(info) { state.rows[i].files = torrent.view.items(info) }
+    }
+
+    let reports: std.sync.Channel<torrent.swarm.Report> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move reports)
+    let queue: std.sync.Channel<torrent.session.Task> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move queue)
+    let inbox: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move inbox)
+    let stops: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..torrent.view.MAX_TORRENTS { stops.push(std.sync.Atomic.new(0)) }
+    let limits = (torrent.limiter.new(state.down), torrent.limiter.new(state.up))
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+
+    let first = state.start_all()
+    for source in sources { first.push(.Add(source.clone())) }
+    let code = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..MAX_RUNNING { tasks.push_linear(fork { run_queue(queue, reports, stops, limits.0, limits.1) }) }
+        let pump = fork { pass_on(reports, inbox, waker) }
+        perform(mut state, first, c, queue, stops, limits.0, limits.1)
+        let config = tui.RunConfig { title: "torrent", mouse: false }
+        let rt = tui.Runtime.new<Msg>(80, 24, .Dark, terminal.caps_from_env(), config)
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg =>
+                let effects = match msg { .Report(r) => s.on_report(r) }
+                perform(mut s, effects, c, queue, stops, limits.0, limits.1)
+                .Redraw
+            },
+            { mut s, ev, rx =>
+                let effects: Vec<torrent.view.Effect> = match ev {
+                    .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { [] } else { s.on_key(code, mods) }
+                    .Paste { span } => s.on_paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+                    .Resize { rows, .. } => { s.height = rows.to_u64(); [] }
+                    _ => return .None
+                }
+                let quit = effects.contains(.Quit)
+                perform(mut s, effects, c, queue, stops, limits.0, limits.1)
+                if quit { .Quit } else { .Redraw }
+            },
+        )
+        // Every session saves its unfinished pieces before it ends.
+        for i in 0..stops.len() { stop_run(stops[i], std.u64.MAX) }
+        queue.close()
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        reports.close()
+        std.tasks.Task.join_ok(move pump)
+        status
+    }
+    torrent.saved.write(c.folder, state.saved())?
+    if code == 0 { 0 } else { 1 }
+}
+
+priv fn stop_run(stop: std.sync.Atomic<u64>, run: u64) { stop.store(run, .Relaxed) }
+
+/// Runs torrents one after another until the queue is closed.
+priv fn run_queue(queue: std.sync.Channel<torrent.session.Task>, reports: std.sync.Channel<torrent.swarm.Report>, stops: Vec<std.sync.Atomic<u64>>, down: torrent.limiter.Limiter, up: torrent.limiter.Limiter) needs { torrent.session.Access } {
+    loop {
+        let t = queue.recv() ?? return
+        torrent.session.run(t, reports, stops[t.id], down, up)
+    }
+}
+
+priv fn pass_on(reports: std.sync.Channel<torrent.swarm.Report>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    loop {
+        let r = reports.recv() ?? return
+        let _ = inbox.try_send(.Report(r))
+        let _ = waker.wake()
+    }
+}
+
+priv fn perform(mut s: torrent.view.State, move effects: Vec<torrent.view.Effect>, c: Config, queue: std.sync.Channel<torrent.session.Task>, stops: Vec<std.sync.Atomic<u64>>, down: torrent.limiter.Limiter, up: torrent.limiter.Limiter) needs { std.sys.Fs } {
+    let todo = effects
+    let next: u64 = 0
+    while next < todo.len() {
+        match todo[next].clone() {
+            .Start(id) => {
+                if s.find(id) is .Some(i) {
+                    try { let _ = queue.try_send(task_for(s.rows[i], c)?) } catch {
+                        torrent.metainfo.Invalid { why } => { s.rows[i].live = false; s.rows[i].trouble = why.clone() }
+                    }
+                }
+            }
+            .Stop(id) => if s.find(id) is .Some(i) { stop_run(stops[id], s.rows[i].run) }
+            .Add(source) => {
+                try {
+                    let t = torrent.saved.load(c.folder, source)?
+                    let files = if t.info is .Some(info) { torrent.storage.keep_info("${torrent.saved.prefix(c.folder, t.info_hash)}.info", info)?; torrent.view.items(info) } else { [] }
+                    todo.append_move(s.add(entry_for(t, c), files))
+                } catch {
+                    torrent.metainfo.Invalid { why } => s.message = "$source: $why"
+                    std.sys.IoError { kind, .. } => s.message = "$source: ${kind.message()}"
+                }
+            }
+            .Forget(hash) => torrent.saved.forget(c.folder, hash)
+            .SetLimits => { down.set(s.down); up.set(s.up) }
+            .Save => {
+                try { torrent.saved.write(c.folder, s.saved())? } catch {
+                    std.sys.IoError { kind, .. } => s.message = "can't save the list: ${kind.message()}"
+                }
+            }
+            .Quit => {}
+        }
+        next += 1
+    }
+}
+
+priv fn entry_for(t: torrent.metainfo.Torrent, c: Config) -> torrent.saved.Entry {
+    let peers: Vec<str> = []
+    for p in t.peers { peers.push(p.text()) }
+    torrent.saved.Entry {
+        hash: torrent.metainfo.hex(t.info_hash), name: t.name.clone(), dir: c.dir.clone(), trackers: t.trackers.clone(), peers,
+        only: [], seed: c.seed, in_order: c.in_order, paused: false, done: false,
+    }
+}
+
+priv fn task_for(r: torrent.view.Row, c: Config) -> torrent.session.Task needs { std.sys.Fs } fails { torrent.metainfo.Invalid } {
+    let t = r.entry.torrent(c.folder)?
+    let only: Vec<torrent.metainfo.Range> = []
+    for n in r.entry.only { only.push(torrent.metainfo.Range { first: n, last: n }) }
+    let saved = torrent.saved.prefix(c.folder, t.info_hash)
+    torrent.session.Task {
+        id: r.id, run: r.run, torrent: t, port: c.port, use_dht: c.use_dht, dht_cache: std.path.join(c.folder, "dht"),
+        options: torrent.swarm.Options { dir: r.entry.dir.clone(), saved, seed: r.entry.seed, max_peers: c.max_peers, in_order: r.entry.in_order, only },
+    }
+}
+
+priv fn sample() -> torrent.view.State {
+    let e = torrent.saved.Entry { hash: "a", name: "Big film.mkv", dir: "/d", trackers: [], peers: [], only: [], seed: true, in_order: true, paused: false, done: false }
+    let s = torrent.view.new(torrent.saved.State { torrents: [e], down: 2097152, up: 0 })
+    let _ = s.start_all()
+    s.rows[0].files = [torrent.view.Item { path: "Big film.mkv", len: 2048 }]
+    s.rows[0].status = .Some(torrent.status.Status { total: 2048, left: 1024, down_rate: 512, up_rate: 0, uploaded: 0, peers: 3 })
+    s
+}
+
+test "the list shows each torrent's progress" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(100, 14)
+    let _ = app.draw { mut v => draw(mut s, mut v) }
+    for text in ["Big film.mkv", "2s left", "50.0% of 2.0 KiB", "3 peers", "in order", "of 2M", "q quit"] { assert app.contains(text) }
+}
+
+test "each dialog fits a small terminal" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(60, 12)
+    s.height = 12
+    let dialogs: Vec<(u32, str)> = [('a', "Add a torrent"), ('l', "Speed limits"), ('d', "files stay"), ('f', "[x] Big film.mkv")]
+    for (key, text) in dialogs {
+        let _ = s.on_key(key, 0)
+        let _ = app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains(text)
+        let _ = s.on_key(terminal.KEY_ESCAPE, 0)
+    }
+    let empty = torrent.view.new(torrent.saved.State { torrents: [], down: 0, up: 0 })
+    let _ = app.draw { mut v => draw(mut empty, mut v) }
+    assert app.contains("No torrents yet")
+}

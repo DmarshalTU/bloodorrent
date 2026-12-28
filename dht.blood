@@ -86,8 +86,9 @@ priv fn search(mut s: Search, port: u16, news: std.sync.Channel<torrent.swarm.Ne
     defer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, .of(.Readable))?
     let start = std.sys.Clock.now()
+    let entered = false
     if s.nodes.len() < ANNOUNCE_TO {
-        for place in ENTRANCES { enter(s, fd, place) }
+        for place in ENTRANCES { if enter(s, fd, place) { entered = true } }
     }
     let ready: Vec<std.sys.PollEvent> = []
     let packet = std.bytes.Bytes.new()
@@ -97,7 +98,7 @@ priv fn search(mut s: Search, port: u16, news: std.sync.Channel<torrent.swarm.Ne
         let now = std.sys.Clock.now()
         let waiting = ask_closest(mut s, fd, now)
         // The entrances aren't in `nodes`, so nothing is waited for until one answers.
-        let opening = s.nodes.is_empty() && now - start < 2 * ANSWER_TIMEOUT
+        let opening = entered && s.nodes.is_empty() && now - start < 2 * ANSWER_TIMEOUT
         if (waiting == 0 && !opening) || now - start > SEARCH_TIMEOUT { break }
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(SECOND / 10))?
         loop {
@@ -115,19 +116,23 @@ priv fn search(mut s: Search, port: u16, news: std.sync.Channel<torrent.swarm.Ne
     if port != 0 { announce(s, fd, port) }
 }
 
-/// Asks a well-known node.
-priv fn enter(s: Search, fd: std.os.Fd, place: str) needs { std.sys.Net, std.sys.Dns } {
+/// Asks a well-known node. False if it can't be reached.
+priv fn enter(s: Search, fd: std.os.Fd, place: str) -> bool needs { std.sys.Net, std.sys.Dns } {
     try {
         let colon = place.find(":")?
         let host = place[..colon].clone()
         let port = std.num.parse_u64(place[colon + 1..])?.to_u16()
         for addr in std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)? {
             if addr.is_v4() {
-                let _ = std.sys.Net.send_to(fd, addr, get_peers(s, 0))?
-                break
+                return std.sys.Net.send_to(fd, addr, get_peers(s, 0))? > 0
             }
         }
-    } catch { _ => () }
+        false
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow {} | std.NotFound {} => false
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } => false
+        std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => false
+    }
 }
 
 /// Gives up on slow nodes and asks the closest new ones. Returns how many we're waiting for.

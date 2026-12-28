@@ -173,11 +173,7 @@ pub fn begin(mut s: Swarm, move info: torrent.metainfo.Info, o: Options, links: 
     if !needed.contains(true) { fail torrent.metainfo.Invalid { why: "there's nothing to download in the chosen files" } }
     links.tell(.Contents(info.clone()))
     // A magnet link's info is kept, so that going on later doesn't depend on finding a peer.
-    let info_path = "${o.saved}.info"
-    if !std.sys.Fs.exists(info_path)? {
-        std.sys.Fs.make_dir_all(std.path.parent(info_path) ?? ".")?
-        std.sys.Fs.write_atomic(info_path, info.raw)?
-    }
+    torrent.storage.keep_info("${o.saved}.info", info)?
     let resuming = false
     for f in info.files { if f.len > 0 && std.sys.Fs.exists(std.path.join(o.dir, f.path))? { resuming = true } }
     s.store = torrent.storage.open(o.dir, o.saved, info, wanted)?
@@ -712,7 +708,7 @@ priv fn ask_for_blocks(mut s: Swarm, i: u64, limit: torrent.limiter.Limiter) {
     if s.peers[i].asked.len() > 0 && s.peers[i].asked.len() + std.num.min(depth / 8, 16) > depth { return }
     while s.peers[i].asked.len() < depth {
         if !limit.take(s.now, torrent.metainfo.BLOCK) { return }
-        let .Some(b) = s.pieces.next(s.peers[i].have, s.peers[i].asked, mut s.rng) else {
+        let .Some(b) = s.pieces.next(s.peers[i].have, s.peers[i].asked, s.now, mut s.rng) else {
             limit.give(torrent.metainfo.BLOCK)
             s.peers[i].retry = s.now + SECOND / 4
             return
@@ -784,10 +780,10 @@ priv fn tick(mut s: Swarm, o: Options) {
     for i in 0..s.peers.len() {
         let before = s.peers[i].down_rate
         s.peers[i].down_rate = (before * 3 + s.peers[i].down_window) / 4
-        // Once a peer stops getting faster, three seconds' worth of requests is enough.
+        // Once a peer stops getting faster, two seconds' worth of requests is enough.
         if s.peers[i].down_window <= before + before / 10 && s.peers[i].asked.len() > 0 { s.peers[i].ramping = false }
         if !s.peers[i].ramping {
-            s.peers[i].depth = std.num.clamp(std.num.max(s.peers[i].down_rate, s.peers[i].down_window) * 3 / torrent.metainfo.BLOCK, FIRST_DEPTH, MAX_DEPTH)
+            s.peers[i].depth = std.num.clamp(std.num.max(s.peers[i].down_rate, s.peers[i].down_window) * 2 / torrent.metainfo.BLOCK, FIRST_DEPTH, MAX_DEPTH)
         }
         s.peers[i].up_rate = (s.peers[i].up_rate * 3 + s.peers[i].up_window) / 4
         s.peers[i].down_window = 0

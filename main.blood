@@ -36,7 +36,8 @@ struct Failed { why: str }
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {
         try {
@@ -55,14 +56,24 @@ pub fn main() -> u8 {
     }
 }
 
-bundle Access = { session.Access, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Signals }
+bundle Access = { session.Access, screen.Access, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Signals }
 
 priv fn start(args: Args) -> u8 needs { Access } fails { std.sys.IoError, metainfo.Invalid, Failed } {
     let folder = saved.folder()
-    if args.sources.is_empty() { fail Failed { why: "name a .torrent file or a magnet link" } }
     if args.max_peers == 0 { fail Failed { why: "--max-peers has to be at least 1" } }
     let down = limiter.parse(args.down) ?? fail Failed { why: "\"${args.down}\" isn't a speed such as 500K or 2M" }
     let up = limiter.parse(args.up) ?? fail Failed { why: "\"${args.up}\" isn't a speed such as 500K or 2M" }
+    if !args.list && (args.view || args.sources.len() != 1) {
+        if !args.files.is_empty() || !args.peer.is_empty() { fail Failed { why: "--files and --peer are for a single torrent. In the full-screen view, press enter to choose files" } }
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail Failed { why: "the full-screen view needs a terminal. Name one torrent to run without it" } }
+        std.sys.Fs.make_dir_all(args.out)?
+        let config = screen.Config {
+            folder, dir: std.sys.Fs.resolve(args.out)?, port: args.port, max_peers: args.max_peers,
+            use_dht: !args.no_dht, seed: args.seed, in_order: args.in_order,
+        }
+        return screen.run(config, args.sources, down, up)?
+    }
+    if args.sources.is_empty() { fail Failed { why: "name a .torrent file or a magnet link" } }
     let t = saved.load(folder, args.sources[0])?
     if args.list { list_files(t)?; return 0 }
     for text in args.peer {

@@ -38,6 +38,13 @@ pub fn open(dir: str, parts: str, info: torrent.metainfo.Info, wanted: Vec<bool>
     s
 }
 
+/// Saves an info dictionary, unless it's already there.
+pub fn keep_info(path: str, info: torrent.metainfo.Info) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, info.raw)?
+}
+
 /// Stands for a file that isn't wanted or needed.
 const CLOSED: i32 = -1
 

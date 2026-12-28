@@ -1,0 +1,508 @@
+/// The full-screen view's state: the list of torrents, and what each key does to it. It touches
+/// neither the screen nor the network; what has to happen elsewhere is returned as `Effect`s.
+namespace torrent.view
+
+pub struct Item { path: str, len: u64 }
+
+pub struct Row {
+    /// Names the torrent to its session; never reused.
+    id: u64
+    entry: torrent.saved.Entry
+    files: Vec<Item>
+    status: Option<torrent.status.Status>
+    /// Percent checked, while that's going on.
+    checking: Option<u64>
+    /// What it's waiting for.
+    note: str
+    /// What ended it.
+    trouble: str
+    /// Counts the times it was started.
+    run: u64
+    /// It has a session, or waits for one.
+    live: bool
+    /// Start it again once its session has ended.
+    again: bool
+    /// Take it off the list once its session has ended.
+    gone: bool
+}
+
+/// What is open over the list.
+pub enum Modal {
+    None
+    Add
+    Limits
+    Remove { id: u64 }
+    Files { id: u64, cursor: u64, chosen: Vec<bool> }
+}
+
+pub struct State {
+    rows: Vec<Row>
+    cursor: u64
+    modal: Modal
+    input: tui.TextInputState
+    /// Shown until the next key.
+    message: str
+    down: u64
+    up: u64
+    next_id: u64
+    /// The screen's height.
+    height: u64
+}
+
+/// Something to do outside of the view.
+@derive(Eq, Show)
+pub enum Effect {
+    Start(u64)
+    Stop(u64)
+    /// A path or magnet link to add.
+    Add(str)
+    /// Delete what's kept for the torrent with this hash.
+    Forget(str)
+    SetLimits
+    Save
+    Quit
+}
+
+/// Each torrent's lines on the screen.
+pub const ROW_HEIGHT: u64 = 3
+/// Lines above and below the list.
+const FRAME: u64 = 4
+/// How many torrents fit in a list. Stop flags are made for this many up front.
+pub const MAX_TORRENTS: u64 = 1000
+
+/// The torrent's files, without the folder that they're all in.
+pub fn items(info: torrent.metainfo.Info) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let folder = "${info.name}/"
+    for f in info.files {
+        let path = if f.path.starts_with(folder) { f.path[folder.len()..].clone() } else { f.path.clone() }
+        out.push(Item { path, len: f.len })
+    }
+    out
+}
+
+pub fn new(s: torrent.saved.State) -> State {
+    let v = State {
+        rows: [], cursor: 0, modal: .None, input: tui.TextInputState.single_line(), message: "",
+        down: s.down, up: s.up, next_id: 0, height: 24,
+    }
+    for e in s.torrents { v.push_row(e) }
+    v
+}
+
+priv fn State.push_row(mut v: State, e: torrent.saved.Entry) {
+    v.rows.push(Row {
+        id: v.next_id, entry: e.clone(), files: [],
+        status: if e.size == 0 { .None } else { .Some(torrent.status.Status { total: e.size, left: e.left, down_rate: 0, up_rate: 0, uploaded: 0, peers: 0 }) },
+        checking: .None, note: "", trouble: "",
+        run: 0, live: false, again: false, gone: false,
+    })
+    v.next_id += 1
+}
+
+pub fn State.saved(v: State) -> torrent.saved.State {
+    let list: Vec<torrent.saved.Entry> = []
+    for r in v.rows {
+        if r.gone { continue }
+        let e = r.entry.clone()
+        if r.status is .Some(s) {
+            e.size = s.total
+            e.left = s.left
+        }
+        list.push(e)
+    }
+    torrent.saved.State { torrents: list, down: v.down, up: v.up }
+}
+
+/// Starts what should be running when the view opens.
+pub fn State.start_all(mut v: State) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for i in 0..v.rows.len() {
+        let e = v.rows[i].entry.clone()
+        if !e.paused && (!e.done || e.seed) { v.start(i, mut out) }
+    }
+    out
+}
+
+priv fn State.start(mut v: State, i: u64, mut out: Vec<Effect>) {
+    if v.rows[i].live {
+        v.rows[i].again = true
+        out.push(.Stop(v.rows[i].id))
+        return
+    }
+    v.rows[i].run += 1
+    v.rows[i].live = true
+    v.rows[i].again = false
+    v.rows[i].trouble = ""
+    v.rows[i].note = ""
+    out.push(.Start(v.rows[i].id))
+}
+
+pub fn State.find(v: State, id: u64) -> Option<u64> {
+    for i in 0..v.rows.len() { if v.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Adds a torrent and starts it.
+pub fn State.add(mut v: State, e: torrent.saved.Entry, files: Vec<Item>) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for r in v.rows { if r.entry.hash == e.hash && !r.gone { v.message = "${e.name} is already in the list"; return out } }
+    if v.next_id >= MAX_TORRENTS { v.message = "the list is full"; return out }
+    v.push_row(e)
+    v.cursor = v.rows.len() - 1
+    let last = v.cursor
+    v.rows[last].files = files.clone()
+    v.start(last, mut out)
+    out.push(.Save)
+    out
+}
+
+/// Takes in what a session reports.
+pub fn State.on_report(mut v: State, r: torrent.swarm.Report) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let .Some(i) = v.find(r.id) else { return out }
+    match r.event {
+        .Contents(info) => {
+            v.rows[i].files = items(info)
+            if v.rows[i].entry.name != info.name {
+                v.rows[i].entry.name = info.name.clone()
+                out.push(.Save)
+            }
+        }
+        .Checking(percent) => v.rows[i].checking = .Some(percent)
+        .Progress { status, note } => {
+            v.rows[i].checking = .None
+            v.rows[i].status = .Some(status)
+            v.rows[i].note = note.clone()
+            let done = status.total > 0 && status.left == 0
+            if done && !v.rows[i].entry.done {
+                v.rows[i].entry.done = true
+                out.push(.Save)
+            }
+        }
+        .Ended { finished, trouble, .. } => {
+            v.rows[i].live = false
+            v.rows[i].checking = .None
+            v.rows[i].trouble = trouble.clone()
+            if v.rows[i].gone {
+                out.push(.Forget(v.rows[i].entry.hash.clone()))
+                v.drop_row(i)
+                return out
+            }
+            if finished && !v.rows[i].entry.done { v.rows[i].entry.done = true; out.push(.Save) }
+            if v.rows[i].again && !v.rows[i].entry.paused { v.start(i, mut out) }
+        }
+    }
+    out
+}
+
+priv fn State.drop_row(mut v: State, i: u64) {
+    let _ = try v.rows.remove(i)
+    if v.cursor > i || v.cursor == v.rows.len() { v.cursor = if v.cursor == 0 { 0 } else { v.cursor - 1 } }
+}
+
+/// The first line of the list to show, so that the cursor's torrent is on the screen.
+pub fn State.scroll(v: State) -> u64 {
+    let room = std.num.max(if v.height > FRAME { v.height - FRAME } else { 0 }, ROW_HEIGHT)
+    let end = (v.cursor + 1) * ROW_HEIGHT
+    if end > room { end - room } else { 0 }
+}
+
+/// Text pasted into the terminal. A file dropped on it arrives this way too.
+pub fn State.on_paste(mut v: State, text: str) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    v.message = ""
+    if v.modal is .Add | .Limits {
+        let _ = v.input.paste(text)
+    } else if v.modal is .None {
+        for line in text.lines() { if !line.trim().is_empty() { out.push(.Add(clean_path(line))) } }
+    }
+    out
+}
+
+/// A path without the quotes or `file://` that dragging a file adds.
+priv fn clean_path(text: str) -> str {
+    let t = text.trim().clone()
+    for q in ["'", "\""] {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) { t = t[1..t.len() - 1].clone() }
+    }
+    if !t.starts_with("file://") { return t }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, t[7..])
+    path
+}
+
+pub fn State.on_key(mut v: State, code: u32, mods: u8) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    v.message = ""
+    if mods & terminal.MOD_CTRL != 0 && code == 'c' { return [.Quit] }
+    match v.modal {
+        .None => v.on_list_key(code, mut out)
+        .Add | .Limits => v.on_input_key(code, mods, mut out)
+        .Remove { id } => {
+            if code == terminal.KEY_ENTER || code == 'y' {
+                v.modal = .None
+                v.remove(id, mut out)
+            } else if code == terminal.KEY_ESCAPE || code == 'n' || code == 'q' {
+                v.modal = .None
+            }
+        }
+        .Files { id, cursor, chosen } => v.on_files_key(code, id, cursor, chosen.clone(), mut out)
+    }
+    out
+}
+
+priv fn State.on_list_key(mut v: State, code: u32, mut out: Vec<Effect>) {
+    if code == 'q' { out.push(.Quit); return }
+    if code == 'a' {
+        v.input.clear()
+        v.modal = .Add
+        return
+    }
+    if code == 'l' {
+        v.input.set_text("${torrent.limiter.text(v.down)} ${torrent.limiter.text(v.up)}")
+        v.modal = .Limits
+        return
+    }
+    if v.rows.is_empty() { return }
+    let i = v.cursor
+    if code == terminal.KEY_UP || code == 'k' {
+        if i > 0 { v.cursor = i - 1 }
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        if i + 1 < v.rows.len() { v.cursor = i + 1 }
+    } else if code == terminal.KEY_HOME || code == 'g' {
+        v.cursor = 0
+    } else if code == terminal.KEY_END || code == 'G' {
+        v.cursor = v.rows.len() - 1
+    } else if v.rows[i].gone {
+        // It's on its way out.
+    } else if code == ' ' || code == 'p' {
+        v.toggle_pause(i, mut out)
+    } else if code == 's' {
+        let seed = !v.rows[i].entry.seed
+        v.rows[i].entry.seed = seed
+        v.message = if seed { "keeps uploading once it's complete" } else { "stops once it's complete" }
+        out.push(.Save)
+        if !v.rows[i].entry.paused && (v.rows[i].live || seed) { v.start(i, mut out) }
+    } else if code == 'o' {
+        let in_order = !v.rows[i].entry.in_order
+        v.rows[i].entry.in_order = in_order
+        v.message = if in_order { "downloads from start to end" } else { "downloads the rarest pieces first" }
+        out.push(.Save)
+        if v.rows[i].live && !v.rows[i].entry.done { v.start(i, mut out) }
+    } else if code == 'd' || code == terminal.KEY_DELETE {
+        v.modal = .Remove { id: v.rows[i].id }
+    } else if code == terminal.KEY_ENTER || code == 'f' {
+        if v.rows[i].files.is_empty() { v.message = "the file list isn't known yet"; return }
+        let chosen: Vec<bool> = Vec.filled(v.rows[i].files.len(), v.rows[i].entry.only.is_empty())
+        for n in v.rows[i].entry.only { if n >= 1 && n <= chosen.len() { chosen[n - 1] = true } }
+        v.modal = .Files { id: v.rows[i].id, cursor: 0, chosen }
+    }
+}
+
+priv fn State.toggle_pause(mut v: State, i: u64, mut out: Vec<Effect>) {
+    if v.rows[i].entry.paused || !v.rows[i].live {
+        // One that failed or is done runs once more, which also checks its files.
+        v.rows[i].entry.paused = false
+        v.start(i, mut out)
+    } else {
+        v.rows[i].entry.paused = true
+        v.rows[i].again = false
+        out.push(.Stop(v.rows[i].id))
+    }
+    out.push(.Save)
+}
+
+priv fn State.remove(mut v: State, id: u64, mut out: Vec<Effect>) {
+    let .Some(i) = v.find(id) else { return }
+    if v.rows[i].live {
+        v.rows[i].gone = true
+        out.push(.Stop(id))
+    } else {
+        out.push(.Forget(v.rows[i].entry.hash.clone()))
+        v.drop_row(i)
+    }
+    out.push(.Save)
+}
+
+priv fn State.on_input_key(mut v: State, code: u32, mods: u8, mut out: Vec<Effect>) {
+    match v.input.handle_key(tui.KeyEvent { code, mods }) {
+        .Cancel => v.modal = .None
+        .Submit => {
+            let text = v.input.text().trim().clone()
+            if v.modal is .Add {
+                v.modal = .None
+                if !text.is_empty() { out.push(.Add(clean_path(text))) }
+                return
+            }
+            let words: Vec<str> = []
+            for w in text.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            let down: Option<u64> = if words.len() == 2 { torrent.limiter.parse(words[0]) } else { .None }
+            let up: Option<u64> = if words.len() == 2 { torrent.limiter.parse(words[1]) } else { .None }
+            if down is .Some(d) {
+                if up is .Some(u) {
+                    v.down = d
+                    v.up = u
+                    v.modal = .None
+                    out.push(.SetLimits)
+                    out.push(.Save)
+                    return
+                }
+            }
+            v.message = "write two speeds, such as 2M 500K. 0 is no limit"
+        }
+        _ => {}
+    }
+}
+
+priv fn State.on_files_key(mut v: State, code: u32, id: u64, cursor: u64, move chosen: Vec<bool>, mut out: Vec<Effect>) {
+    if code == terminal.KEY_ESCAPE || code == 'q' { v.modal = .None; return }
+    let at = cursor
+    if (code == terminal.KEY_UP || code == 'k') && at > 0 { at -= 1 }
+    if (code == terminal.KEY_DOWN || code == 'j') && at + 1 < chosen.len() { at += 1 }
+    if code == ' ' { chosen[at] = !chosen[at] }
+    if code == 'a' {
+        let all = chosen.contains(false)
+        for i in 0..chosen.len() { chosen[i] = all }
+    }
+    if code != terminal.KEY_ENTER { v.modal = .Files { id, cursor: at, chosen }; return }
+    if !chosen.contains(true) {
+        v.message = "choose at least one file"
+        v.modal = .Files { id, cursor: at, chosen }
+        return
+    }
+    v.modal = .None
+    let .Some(i) = v.find(id) else { return }
+    let only: Vec<u64> = []
+    if chosen.contains(false) { for k in 0..chosen.len() { if chosen[k] { only.push(k + 1) } } }
+    if only == v.rows[i].entry.only { return }
+    v.rows[i].entry.only = only
+    v.rows[i].entry.done = false
+    if !v.rows[i].entry.paused { v.start(i, mut out) }
+    out.push(.Save)
+}
+
+/// What a torrent is doing, in a few words.
+pub fn Row.doing(r: Row) -> str {
+    if r.gone { return "removing" }
+    if !r.trouble.is_empty() { return r.trouble.clone() }
+    if r.entry.paused { return if r.live { "stopping" } else { "paused" } }
+    if !r.live { return if r.entry.done { "done" } else { "stopped" } }
+    if r.checking is .Some(p) { return "checking $p%" }
+    let .Some(s) = r.status else { return "waiting for its turn" }
+    if s.total > 0 && s.left == 0 { return if r.entry.seed { "seeding" } else { "finishing" } }
+    if s.peers == 0 { return if r.note.is_empty() { "looking for peers" } else { r.note.clone() } }
+    if s.total == 0 { return "getting the file list" }
+    if s.down_rate == 0 { "waiting for data" } else { "${torrent.status.duration(s.left / s.down_rate)} left" }
+}
+
+/// Thousandths done.
+pub fn Row.permille(r: Row) -> u64 {
+    let .Some(s) = r.status else { return if r.entry.done { 1000 } else { 0 } }
+    if s.total == 0 { 0 } else { ((s.total - s.left).to_f64() / s.total.to_f64() * 1000.0).to_u64() }
+}
+
+/// The numbers under a torrent's name.
+pub fn Row.details(r: Row) -> str {
+    let out = ""
+    if r.status is .Some(s) {
+        if s.total > 0 { out.push("${torrent.status.percent(s.total - s.left, s.total)} of ${torrent.status.bytes(s.total)}") }
+        if r.live && !r.entry.paused {
+            if s.left > 0 || s.total == 0 { out.push("  \u{2193} ${torrent.status.bytes(s.down_rate)}/s") }
+            out.push("  \u{2191} ${torrent.status.bytes(s.up_rate)}/s  ${s.peers} peers")
+        }
+    }
+    if !r.entry.only.is_empty() && !r.files.is_empty() { out.push("  ${r.entry.only.len()} of ${r.files.len()} files") }
+    if r.entry.in_order { out.push("  in order") }
+    if r.entry.seed { out.push("  seeds") }
+    out.trim().clone()
+}
+
+/// Everything's speed together.
+pub fn State.rates(v: State) -> (u64, u64) {
+    let (down, up): (u64, u64) = (0, 0)
+    for r in v.rows {
+        if !r.live { continue }
+        if r.status is .Some(s) {
+            down += s.down_rate
+            up += s.up_rate
+        }
+    }
+    (down, up)
+}
+
+priv fn entry(hash: str) -> torrent.saved.Entry {
+    torrent.saved.Entry { hash: hash.clone(), name: "name $hash", dir: "/d", trackers: [], peers: [], only: [], seed: false, in_order: false, paused: false, done: false }
+}
+
+priv fn two() -> State { new(torrent.saved.State { torrents: [entry("a"), entry("b")], down: 0, up: 0 }) }
+
+priv fn report(id: u64, event: torrent.swarm.Event) -> torrent.swarm.Report { torrent.swarm.Report { id, event: event.clone() } }
+priv fn ended(finished: bool) -> torrent.swarm.Event { .Ended { finished, trouble: "", downloaded: 0, uploaded: 0 } }
+
+test "only what should run is started" {
+    let v = two()
+    v.rows[0].entry.paused = true
+    assert v.start_all() == [.Start(1)]
+    v = two()
+    v.rows[0].entry.done = true
+    v.rows[1].entry.done = true
+    v.rows[1].entry.seed = true
+    assert v.start_all() == [.Start(1)]
+}
+
+test "pausing stops, and going on starts a new run once the old one has ended" {
+    let v = two()
+    let _ = v.start_all()
+    assert v.on_key(' ', 0) == [.Stop(0), .Save] && v.rows[0].doing() == "stopping"
+    // Going on before the session has ended waits for that.
+    assert v.on_key(' ', 0) == [.Stop(0), .Save] && v.rows[0].run == 1
+    assert v.on_report(report(0, ended(false))) == [.Start(0)] && v.rows[0].run == 2
+    assert v.on_key(' ', 0) == [.Stop(0), .Save]
+    assert v.on_report(report(0, ended(false))).is_empty() && v.rows[0].doing() == "paused"
+}
+
+test "removing waits for the session, and the cursor stays in the list" {
+    let v = two()
+    let _ = v.start_all()
+    v.cursor = 1
+    let _ = v.on_key('d', 0)
+    assert v.on_key(terminal.KEY_ESCAPE, 0).is_empty() && v.rows.len() == 2
+    let _ = v.on_key('d', 0)
+    assert v.on_key(terminal.KEY_ENTER, 0) == [.Stop(1), .Save] && v.saved().torrents.len() == 1
+    assert v.on_report(report(1, ended(false))) == [.Forget("b")]
+    assert v.rows.len() == 1 && v.cursor == 0
+}
+
+test "files are chosen, and the torrent runs again with them" {
+    let v = two()
+    let _ = v.start_all()
+    v.rows[0].files = [Item { path: "x", len: 1 }, Item { path: "y", len: 2 }]
+    let _ = v.on_key(terminal.KEY_ENTER, 0)
+    let _ = v.on_key(' ', 0)
+    assert v.on_key(terminal.KEY_ENTER, 0) == [.Stop(0), .Save]
+    assert v.rows[0].entry.only == [2] && v.rows[0].again
+    let _ = v.on_key(terminal.KEY_ENTER, 0)
+    let _ = v.on_key(terminal.KEY_DOWN, 0)
+    let _ = v.on_key(' ', 0)
+    assert v.on_key(terminal.KEY_ENTER, 0).is_empty() && v.message == "choose at least one file"
+}
+
+test "links are added by typing or pasting, once each" {
+    let v = two()
+    let _ = v.on_key('a', 0)
+    for c in "x.torrent".chars() { let _ = v.on_key(c, 0) }
+    assert v.on_key(terminal.KEY_ENTER, 0) == [.Add("x.torrent")]
+    assert v.on_paste("magnet:?a\n\n'/tmp/b c.torrent'\nfile:///tmp/d%20e.torrent\n") == [.Add("magnet:?a"), .Add("/tmp/b c.torrent"), .Add("/tmp/d e.torrent")]
+    assert v.add(entry("c"), []) == [.Start(2), .Save] && v.cursor == 2
+    assert v.add(entry("c"), []).is_empty() && v.message.contains("already")
+}
+
+test "speed limits are typed as two speeds" {
+    let v = two()
+    let _ = v.on_key('l', 0)
+    v.input.set_text("2M")
+    assert v.on_key(terminal.KEY_ENTER, 0).is_empty() && !v.message.is_empty()
+    v.input.set_text("2M 500K")
+    assert v.on_key(terminal.KEY_ENTER, 0) == [.SetLimits, .Save] && v.down == 2097152 && v.up == 512000
+}
