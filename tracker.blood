@@ -1,0 +1,244 @@
+/// Asks trackers, over HTTP(S) and UDP, for peers.
+namespace torrent.tracker
+
+/// The tracker said no, or couldn't be reached.
+@derive(Eq, Show)
+pub struct Refused { why: str }
+
+/// The numbers are the ones UDP trackers use.
+@derive(Copy, Eq)
+pub enum Event { None, Completed, Started, Stopped }
+
+/// What we tell a tracker.
+@derive(Copy)
+pub struct Announce {
+    info_hash: [u8; 20]
+    peer_id: [u8; 20]
+    port: u16
+    downloaded: u64
+    uploaded: u64
+    left: u64
+    event: Event
+}
+
+pub struct Reply {
+    peers: Vec<std.sys.SocketAddr>
+    /// Seconds to wait before asking again.
+    interval: u64
+}
+
+const PEERS_WANTED: u32 = 100
+const MIN_INTERVAL: u64 = 60
+const MAX_INTERVAL: u64 = 3600
+
+pub bundle Access = { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random }
+
+/// Announces to the tracker at `url`.
+pub fn announce(url: str, a: Announce, timeout_ms: u64) -> Reply needs { Access } fails { Refused } {
+    let r = if url.starts_with("udp://") {
+        announce_udp(url, a, timeout_ms)?
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        announce_http(url, a, timeout_ms)?
+    } else {
+        fail Refused { why: "unsupported tracker address" }
+    }
+    r.interval = std.num.clamp(r.interval, MIN_INTERVAL, MAX_INTERVAL)
+    r
+}
+
+priv fn http_url(url: str, a: Announce) -> str {
+    let u = url.clone()
+    u.push(if url.contains("?") { "&" } else { "?" })
+    u.push("info_hash=")
+    std.enc.push_percent_bytes(mut u, a.info_hash, .Component)
+    u.push("&peer_id=")
+    std.enc.push_percent_bytes(mut u, a.peer_id, .Component)
+    u.push("&port=${a.port}&uploaded=${a.uploaded}&downloaded=${a.downloaded}&left=${a.left}&compact=1&numwant=$PEERS_WANTED")
+    match a.event {
+        .None => {}
+        .Completed => u.push("&event=completed")
+        .Started => u.push("&event=started")
+        .Stopped => u.push("&event=stopped")
+    }
+    u
+}
+
+priv fn announce_http(url: str, a: Announce, timeout_ms: u64) -> Reply needs { http.Client } fails { Refused } {
+    let req = http.ClientRequest.get(http_url(url, a))
+        .with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+        .with_max_response_bytes(1_048_576)
+    try {
+        let resp = http.execute_with_redirects(req, http.RedirectConfig { allow_https_downgrade: true })?
+        // A refusal can come with an error status, so the reason is looked for first.
+        if !resp.is_ok() && !resp.bytes().starts_with(b"d") { fail Refused { why: "HTTP status ${resp.status}" } }
+        read_reply(resp.bytes())?
+    } catch {
+        torrent.bencode.Bad { .. } => fail Refused { why: "the reply isn't from a tracker" },
+        Refused { why } => fail Refused { why },
+        // `describe` would print the whole address, which can hold a private key.
+        http.ClientError.Request { kind, .. } => fail Refused { why: http_trouble(kind) },
+        http.ClientError.Response { .. } => fail Refused { why: "broken HTTP reply" },
+    }
+}
+
+priv fn http_trouble(kind: http.RequestError) -> str {
+    match kind {
+        .Timeout { .. } => "no answer"
+        .Dns { .. } => "can't find the host"
+        .Connect { .. } => "can't connect"
+        .InvalidUrl { .. } => "bad address"
+        _ => "the request failed"
+    }
+}
+
+priv fn read_reply(d: [u8]) -> Reply fails { Refused, torrent.bencode.Bad } {
+    if torrent.bencode.find(d, 0, b"failure reason")? is .Some(at) {
+        fail Refused { why: std.text.from_utf8_lossy(torrent.bencode.text(d, at)?) }
+    }
+    let peers: Vec<std.sys.SocketAddr> = []
+    if torrent.bencode.find(d, 0, b"peers")? is .Some(at) {
+        if d[at] == 'l' {
+            for p in torrent.bencode.items(d, at)? {
+                let ip = std.text.from_utf8_lossy(torrent.bencode.text(d, torrent.bencode.need(d, p, b"ip")?)?)
+                let port = torrent.bencode.uint(d, torrent.bencode.need(d, p, b"port")?)?
+                if port > 0 && port < 65536 {
+                    if (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())).ok() is .Some(addr) { peers.push(addr) }
+                }
+            }
+        } else {
+            torrent.wire.push_peers(mut peers, torrent.bencode.text(d, at)?)
+        }
+    }
+    if torrent.bencode.find(d, 0, b"peers6")? is .Some(at) { torrent.wire.push_peers6(mut peers, torrent.bencode.text(d, at)?) }
+    let interval = if torrent.bencode.find(d, 0, b"interval")? is .Some(at) { torrent.bencode.uint(d, at)? } else { 1800 }
+    Reply { peers, interval }
+}
+
+/// The host and port of `udp://host:port/...`.
+priv fn udp_host(url: str) -> (str, u16) fails { Refused } {
+    let rest = url[6..].clone()
+    let end = rest.find("/") ?? rest.len()
+    let place = rest[..end].clone()
+    let colon = place.rfind(":") ?? fail Refused { why: "the address has no port" }
+    let port = std.num.parse_u64(place[colon + 1..]) ?? 0
+    if port == 0 || port > 65535 { fail Refused { why: "bad port" } }
+    let host = place[..colon].clone()
+    (host.replace("[", "").replace("]", ""), port.to_u16())
+}
+
+priv fn announce_udp(url: str, a: Announce, timeout_ms: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random } fails { Refused } {
+    let (host, port) = udp_host(url)?
+    try {
+        let found = std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)?
+        if found.is_empty() { fail Refused { why: "$host has no address" } }
+        let addr = found[0]
+        for f in found { if f.is_v4() { addr = f; break } }
+        let fd = std.sys.Net.socket(addr.family(), .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, .of(.Readable))?
+        let seed = std.sys.Random.bytes(12)?
+        let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+        let hello = std.bytes.Bytes.new()
+        hello.push_u64_be(0x0000_0417_2710_1980)
+        hello.push_u32_be(0)
+        hello.push_bytes(seed.view_of()[0..4])
+        let greeting = ask(fd, mut poll, addr, hello, deadline)?
+        if greeting.len() < 16 { fail Refused { why: "short reply" } }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(greeting.view_range(8, 16))
+        push_announce(mut out, a, seed)
+        read_udp_reply(ask(fd, mut poll, addr, out, deadline)?, addr.is_v6())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refused { why: kind.message() },
+        std.os.Errno { .. } => fail Refused { why: "no random numbers" },
+        std.Malformed { .. } => fail Refused { why: "bad address for $host" },
+        Refused { why } => fail Refused { why },
+        _ => fail Refused { why: "can't find $host" },
+    }
+}
+
+/// Everything after the connection id.
+priv fn push_announce(mut out: std.bytes.Bytes, a: Announce, seed: [u8]) {
+    out.push_u32_be(1)
+    out.push_bytes(seed[4..8])
+    out.push_bytes(a.info_hash)
+    out.push_bytes(a.peer_id)
+    out.push_u64_be(a.downloaded)
+    out.push_u64_be(a.left)
+    out.push_u64_be(a.uploaded)
+    out.push_u32_be(match a.event { .None => 0, .Completed => 1, .Started => 2, .Stopped => 3 })
+    out.push_u32_be(0)
+    out.push_bytes(seed[8..12])
+    out.push_u32_be(PEERS_WANTED)
+    out.push_u16_be(a.port)
+}
+
+priv fn read_udp_reply(d: std.bytes.Bytes, v6: bool) -> Reply fails { Refused } {
+    let r = std.bytes.Reader.new(d)
+    let _ = r.skip(8)
+    let .Some(interval) = r.u32_be() else { fail Refused { why: "short reply" } }
+    if d.len() < 20 { fail Refused { why: "short reply" } }
+    let peers: Vec<std.sys.SocketAddr> = []
+    let body = d.view_range(20, d.len())
+    if v6 { torrent.wire.push_peers6(mut peers, body) } else { torrent.wire.push_peers(mut peers, body) }
+    Reply { peers, interval: interval.to_u64() }
+}
+
+/// Sends `request` until its answer arrives. Datagrams get lost, so it's sent again every 3
+/// seconds. Bytes 8 to 16 of a request are its action and a random number the answer repeats.
+priv fn ask(fd: std.os.Fd, mut poll: std.sys.Poller, addr: std.sys.SocketAddr, request: std.bytes.Bytes, deadline: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Refused } {
+    let ready: Vec<std.sys.PollEvent> = []
+    let answer = std.bytes.Bytes.new()
+    let resend: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Refused { why: "no answer" } }
+        if now >= resend {
+            let _ = std.sys.Net.send_to(fd, addr, request)?
+            resend = now + 3_000_000_000
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(std.num.min(resend, deadline) - now))?
+        if ready.is_empty() { continue }
+        answer.clear()
+        let from = try { std.sys.Net.recv_from(fd, mut answer, 65535)?.addr } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => continue,
+            e => fail e,
+        }
+        if from != addr || answer.len() < 8 || !torrent.wire.same(answer.view_range(4, 8), request.view_range(12, 16)) { continue }
+        if torrent.wire.same(answer.view_range(0, 4), b"\x00\x00\x00\x03") {
+            fail Refused { why: std.text.from_utf8_lossy(answer.view_range(8, answer.len())) }
+        }
+        if torrent.wire.same(answer.view_range(0, 4), request.view_range(8, 12)) { return answer }
+    }
+}
+
+priv fn sample() -> Announce {
+    Announce {
+        info_hash: torrent.metainfo.hash_at(b"\x12\x34 bcdefghijklmnopqrs", 0),
+        peer_id: torrent.metainfo.hash_at(b"-BL0001-abcdefghijkl", 0),
+        port: 6881, downloaded: 1, uploaded: 2, left: 3, event: .Started,
+    }
+}
+
+test "builds an HTTP announce" {
+    assert http_url("http://t/a", sample()) == "http://t/a?info_hash=%124%20bcdefghijklmnopqr&peer_id=-BL0001-abcdefghijkl&port=6881&uploaded=2&downloaded=1&left=3&compact=1&numwant=100&event=started"
+    assert http_url("http://t/a?k=1", sample()).starts_with("http://t/a?k=1&info_hash=")
+}
+
+test "reads both kinds of HTTP peer lists, and refusals" {
+    let compact = read_reply(b"d8:intervali900e5:peers6:\x0a\x00\x00\x01\x1a\xe1e")?
+    assert compact.interval == 900 && compact.peers[0].text() == "10.0.0.1:6881"
+    let listed = read_reply(b"d8:intervali900e5:peersld2:ip8:10.0.0.24:porti80eeee")?
+    assert listed.peers.len() == 1 && listed.peers[0].text() == "10.0.0.2:80"
+    let why = try { let _ = read_reply(b"d14:failure reason4:nopee")?; "" } catch { Refused { why } => why, torrent.bencode.Bad { .. } => "bad" }
+    assert why == "nope"
+}
+
+test "reads UDP tracker addresses" {
+    assert udp_host("udp://t.example:1337/announce")? == ("t.example", 1337)
+    assert udp_host("udp://[::1]:80")? == ("::1", 80)
+    assert (try udp_host("udp://t.example")).is_err()
+}

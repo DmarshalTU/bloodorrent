@@ -1,0 +1,269 @@
+/// The peer protocol's bytes: the handshake, messages and the extension messages used for
+/// magnet links. No sockets here.
+namespace torrent.wire
+
+pub const HANDSHAKE: u64 = 68
+const PROTOCOL: [u8; 20] = b"\x13BitTorrent protocol"
+/// The largest message a peer may send: a block, or a bitfield for 8 million pieces.
+const MAX_FRAME: u64 = 1_048_576
+
+/// The number we ask peers to use when they send us each extension message.
+pub const OUR_METADATA: u8 = 1
+pub const OUR_PEX: u8 = 2
+
+/// How many requests we queue for each peer.
+pub const OUR_QUEUE: u64 = 2000
+
+/// The peer broke the protocol.
+@derive(Copy, Eq, Show)
+pub struct Broken {}
+
+/// A block: `len` bytes at `begin` in piece `piece`.
+@derive(Copy, Eq, Show)
+pub struct Block { piece: u64, begin: u64, len: u64 }
+
+/// One message. `from` and `to` are offsets in the bytes it was read from.
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    KeepAlive
+    Choke
+    Unchoke
+    Interested
+    NotInterested
+    Have(u64)
+    Bitfield { from: u64, to: u64 }
+    Request(Block)
+    Piece { piece: u64, begin: u64, from: u64, to: u64 }
+    Cancel(Block)
+    Extended { id: u8, from: u64, to: u64 }
+    Unknown
+}
+
+pub fn push_handshake(mut out: std.bytes.Bytes, info_hash: [u8], peer_id: [u8]) {
+    out.push_bytes(PROTOCOL)
+    // Byte 5, bit 0x10: we support extension messages.
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x10\x00\x00")
+    out.push_bytes(info_hash)
+    out.push_bytes(peer_id)
+}
+
+/// Checks the 68-byte handshake at the start of `d`: whether the peer supports extension messages.
+pub fn read_handshake(d: [u8], info_hash: [u8]) -> bool fails { Broken } {
+    if d.len() < HANDSHAKE || !same(d[0..20], PROTOCOL) || !same(d[28..48], info_hash) { fail Broken {} }
+    d[25] & 16 != 0
+}
+
+pub fn same(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Equal }
+
+/// The message at `at` and the offset after it, or nothing until all of it has arrived.
+pub fn next(d: [u8], at: u64) -> Option<(Msg, u64)> fails { Broken } {
+    if d.len() - at < 4 { return .None }
+    let len = u32_at(d, at)
+    if len > MAX_FRAME { fail Broken {} }
+    if d.len() - at - 4 < len { return .None }
+    let end = at + 4 + len
+    if len == 0 { return .Some((.KeepAlive, end)) }
+    let body = at + 5
+    let size = len - 1
+    let msg: Msg = match d[at + 4] {
+        0 => .Choke
+        1 => .Unchoke
+        2 => .Interested
+        3 => .NotInterested
+        4 => { need(size == 4)?; .Have(u32_at(d, body)) }
+        5 => .Bitfield { from: body, to: end }
+        6 => { need(size == 12)?; .Request(block_at(d, body)) }
+        7 => { need(size > 8)?; .Piece { piece: u32_at(d, body), begin: u32_at(d, body + 4), from: body + 8, to: end } }
+        8 => { need(size == 12)?; .Cancel(block_at(d, body)) }
+        20 => { need(size >= 1)?; .Extended { id: d[body], from: body + 1, to: end } }
+        _ => .Unknown
+    }
+    .Some((msg, end))
+}
+
+priv fn need(ok: bool) fails { Broken } { if !ok { fail Broken {} } }
+
+priv fn u32_at(d: [u8], at: u64) -> u64 {
+    (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16) | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64()
+}
+
+priv fn block_at(d: [u8], at: u64) -> Block {
+    Block { piece: u32_at(d, at), begin: u32_at(d, at + 4), len: u32_at(d, at + 8) }
+}
+
+pub fn push_keep_alive(mut out: std.bytes.Bytes) { out.push_u32_be(0) }
+
+/// Choke, unchoke, interested and not interested have no body.
+pub fn push_choke(mut out: std.bytes.Bytes, on: bool) { push_plain(mut out, if on { 0 } else { 1 }) }
+pub fn push_interested(mut out: std.bytes.Bytes, on: bool) { push_plain(mut out, if on { 2 } else { 3 }) }
+
+priv fn push_plain(mut out: std.bytes.Bytes, id: u8) {
+    out.push_u32_be(1)
+    out.push_byte(id)
+}
+
+pub fn push_have(mut out: std.bytes.Bytes, piece: u64) {
+    out.push_u32_be(5)
+    out.push_byte(4)
+    out.push_u32_be(piece.to_u32())
+}
+
+pub fn push_bitfield(mut out: std.bytes.Bytes, bits: [u8]) {
+    out.push_u32_be((bits.len() + 1).to_u32())
+    out.push_byte(5)
+    out.push_bytes(bits)
+}
+
+pub fn push_request(mut out: std.bytes.Bytes, b: Block) { push_block(mut out, 6, b) }
+pub fn push_cancel(mut out: std.bytes.Bytes, b: Block) { push_block(mut out, 8, b) }
+
+priv fn push_block(mut out: std.bytes.Bytes, id: u8, b: Block) {
+    out.push_u32_be(13)
+    out.push_byte(id)
+    out.push_u32_be(b.piece.to_u32())
+    out.push_u32_be(b.begin.to_u32())
+    out.push_u32_be(b.len.to_u32())
+}
+
+/// The start of a piece message; the block's `b.len` bytes have to follow.
+pub fn push_piece_head(mut out: std.bytes.Bytes, b: Block) {
+    out.push_u32_be((b.len + 9).to_u32())
+    out.push_byte(7)
+    out.push_u32_be(b.piece.to_u32())
+    out.push_u32_be(b.begin.to_u32())
+}
+
+priv fn push_extended(mut out: std.bytes.Bytes, id: u8, head: str, tail: [u8]) {
+    out.push_u32_be((head.len() + tail.len() + 2).to_u32())
+    out.push_byte(20)
+    out.push_byte(id)
+    out.push_str(head)
+    out.push_bytes(tail)
+}
+
+/// Says which extension messages we take, and how long the info dictionary is if we have it.
+pub fn push_hello(mut out: std.bytes.Bytes, metadata_len: u64, port: u16) {
+    let size = if metadata_len > 0 { "13:metadata_sizei${metadata_len}e" } else { "" }
+    push_extended(mut out, 0, "d1:md11:ut_metadatai${OUR_METADATA}e6:ut_pexi${OUR_PEX}ee${size}1:pi${port}e4:reqqi${OUR_QUEUE}e1:v13:Blood torrente", b"")
+}
+
+/// What a peer said in its extension handshake.
+@derive(Copy, Eq, Show)
+pub struct Hello {
+    /// The number to use for metadata messages to this peer; 0 if it doesn't take them.
+    metadata_id: u8 = 0
+    metadata_len: u64 = 0
+    /// How many requests the peer will queue.
+    reqq: u64 = 250
+}
+
+pub fn read_hello(d: [u8]) -> Hello fails { torrent.bencode.Bad } {
+    let hello = Hello {}
+    if torrent.bencode.find(d, 0, b"m")? is .Some(m) {
+        if torrent.bencode.find(d, m, b"ut_metadata")? is .Some(at) { hello.metadata_id = torrent.bencode.uint(d, at)?.to_u8() }
+    }
+    if torrent.bencode.find(d, 0, b"metadata_size")? is .Some(at) { hello.metadata_len = torrent.bencode.uint(d, at)? }
+    if torrent.bencode.find(d, 0, b"reqq")? is .Some(at) { hello.reqq = torrent.bencode.uint(d, at)? }
+    hello
+}
+
+pub fn push_metadata_request(mut out: std.bytes.Bytes, id: u8, part: u64) {
+    push_extended(mut out, id, "d8:msg_typei0e5:piecei${part}ee", b"")
+}
+
+pub fn push_metadata_part(mut out: std.bytes.Bytes, id: u8, part: u64, total: u64, data: [u8]) {
+    push_extended(mut out, id, "d8:msg_typei1e5:piecei${part}e10:total_sizei${total}ee", data)
+}
+
+pub fn push_metadata_reject(mut out: std.bytes.Bytes, id: u8, part: u64) {
+    push_extended(mut out, id, "d8:msg_typei2e5:piecei${part}ee", b"")
+}
+
+/// A metadata message: `kind` is 0 for a request, 1 for data and 2 for a refusal. The data
+/// starts at `data`.
+@derive(Copy, Eq, Show)
+pub struct Metadata { kind: u64, part: u64, data: u64 }
+
+pub fn read_metadata(d: [u8]) -> Metadata fails { torrent.bencode.Bad } {
+    Metadata {
+        kind: torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"msg_type")?)?,
+        part: torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"piece")?)?,
+        data: torrent.bencode.skip(d, 0)?,
+    }
+}
+
+/// The addresses another peer knows about.
+pub fn read_pex(d: [u8]) -> Vec<std.sys.SocketAddr> fails { torrent.bencode.Bad } {
+    let found: Vec<std.sys.SocketAddr> = []
+    if torrent.bencode.find(d, 0, b"added")? is .Some(at) { push_peers(mut found, torrent.bencode.text(d, at)?) }
+    if torrent.bencode.find(d, 0, b"added6")? is .Some(at) { push_peers6(mut found, torrent.bencode.text(d, at)?) }
+    found
+}
+
+/// Compact IPv4 peers: 4 address bytes and 2 port bytes each.
+pub fn push_peers(mut found: Vec<std.sys.SocketAddr>, d: [u8]) {
+    for i in 0..d.len() / 6 {
+        let at = i * 6
+        let port = port_at(d, at + 4)
+        if port != 0 { found.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(u32_at(d, at).to_u32()), port)) }
+    }
+}
+
+/// Compact IPv6 peers: 16 address bytes and 2 port bytes each.
+pub fn push_peers6(mut found: Vec<std.sys.SocketAddr>, d: [u8]) {
+    for i in 0..d.len() / 18 {
+        let at = i * 18
+        let octets: [u8; 16] = [0; 16]
+        for k in 0..16 { octets[k] = d[at + k] }
+        let port = port_at(d, at + 16)
+        if port != 0 { found.push(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)) }
+    }
+}
+
+priv fn port_at(d: [u8], at: u64) -> u16 { ((d[at].to_u64() << 8) | d[at + 1].to_u64()).to_u16() }
+
+test "the handshake reads back" {
+    let out = std.bytes.Bytes.new()
+    push_handshake(mut out, b"aaaaaaaaaaaaaaaaaaaa", b"-BL0001-bbbbbbbbbbbb")
+    assert out.len() == HANDSHAKE
+    assert read_handshake(out, b"aaaaaaaaaaaaaaaaaaaa")?
+    assert (try read_handshake(out, b"cccccccccccccccccccc")).is_err()
+}
+
+test "messages read back, and wait until they're whole" {
+    let out = std.bytes.Bytes.new()
+    let b = Block { piece: 7, begin: 16384, len: 3 }
+    push_have(mut out, 300)
+    push_request(mut out, b)
+    push_piece_head(mut out, b)
+    out.push_bytes(b"xyz")
+    push_keep_alive(mut out)
+    let .Some((have, a)) = next(out, 0)? else { fail Broken {} }
+    assert have == .Have(300)
+    let .Some((request, c)) = next(out, a)? else { fail Broken {} }
+    assert request == .Request(b)
+    let .Some((piece, e)) = next(out, c)? else { fail Broken {} }
+    assert piece == .Piece { piece: 7, begin: 16384, from: e - 3, to: e }
+    assert next(out, e)? == .Some((Msg.KeepAlive, e + 4))
+    for cut in 0..9 { assert next(out.view_range(0, cut), 0)? is .None }
+}
+
+test "refuses oversized and malformed messages" {
+    assert (try next(b"\xff\xff\xff\xff\x07", 0)).is_err()
+    assert (try next(b"\x00\x00\x00\x02\x04\x00", 0)).is_err()
+    assert (try next(b"\x00\x00\x00\x03\x07\x00\x00", 0)).is_err()
+}
+
+test "extension messages read back" {
+    let out = std.bytes.Bytes.new()
+    push_hello(mut out, 40000, 6881)
+    let hello = read_hello(out.view_range(6, out.len()))?
+    assert hello.metadata_id == OUR_METADATA && hello.metadata_len == 40000 && hello.reqq == OUR_QUEUE
+    out.clear()
+    push_metadata_part(mut out, 3, 2, 40000, b"data")
+    let body = out.view_range(6, out.len())
+    let m = read_metadata(body)?
+    assert m.kind == 1 && m.part == 2 && same(body[m.data..], b"data")
+    let pex = read_pex(b"d5:added12:\x0a\x00\x00\x01\x1a\xe1\x0a\x00\x00\x02\x00\x00e")?
+    assert pex.len() == 1 && pex[0].text() == "10.0.0.1:6881"
+}

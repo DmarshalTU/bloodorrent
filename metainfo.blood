@@ -1,0 +1,208 @@
+/// What a torrent contains: read from a `.torrent` file, or from the metadata peers send for a
+/// magnet link.
+namespace torrent.metainfo
+
+/// Why a torrent or magnet link can't be used.
+@derive(Eq, Show)
+pub struct Invalid { why: str }
+
+/// One file, and where it starts in the torrent's single run of bytes.
+pub struct File { path: str, start: u64, len: u64 }
+
+/// The info dictionary.
+pub struct Info {
+    name: str
+    piece_len: u64
+    /// 20 bytes of SHA-1 for each piece.
+    hashes: Vec<u8>
+    files: Vec<File>
+    total: u64
+    private: bool
+    /// The dictionary's own bytes, for peers that ask for them.
+    raw: Vec<u8>
+}
+
+/// Where to find a torrent. `info` is empty for a magnet link until a peer sends it.
+pub struct Torrent {
+    info_hash: [u8; 20]
+    name: str
+    trackers: Vec<str>
+    peers: Vec<std.sys.SocketAddr>
+    info: Option<Info>
+}
+
+/// 16 KiB, the size peers ask for data in.
+pub const BLOCK: u64 = 16384
+const MAX_PIECE: u64 = 268_435_456
+
+/// The length of piece `p`: `piece_len`, except for a shorter last one.
+pub fn Info.size_of(i: Info, p: u64) -> u64 { std.num.min(i.piece_len, i.total - p * i.piece_len) }
+
+/// Reads a `.torrent` file.
+pub fn parse(d: [u8]) -> Torrent fails { Invalid } {
+    try { read(d)? } catch {
+        torrent.bencode.Bad { at } => fail Invalid { why: "not a valid .torrent file (byte $at)" },
+        e => fail e,
+    }
+}
+
+priv fn read(d: [u8]) -> Torrent fails { Invalid, torrent.bencode.Bad } {
+    let at = torrent.bencode.need(d, 0, b"info")?
+    let raw = d[at..torrent.bencode.skip(d, at)?]
+    let info = parse_info(raw)?
+    let trackers: Vec<str> = []
+    if torrent.bencode.find(d, 0, b"announce-list")? is .Some(list) {
+        for tier in torrent.bencode.items(d, list)? {
+            for url in torrent.bencode.items(d, tier)? { add_tracker(mut trackers, torrent.bencode.text(d, url)?) }
+        }
+    }
+    if torrent.bencode.find(d, 0, b"announce")? is .Some(url) {
+        add_tracker(mut trackers, torrent.bencode.text(d, url)?)
+    }
+    Torrent { info_hash: std.crypto.sha1(raw), name: info.name.clone(), trackers, peers: [], info: .Some(info) }
+}
+
+priv fn add_tracker(mut trackers: Vec<str>, url: [u8]) {
+    let text = std.text.from_utf8_lossy(url)
+    if !text.is_empty() && !trackers.contains(text) { trackers.push(text) }
+}
+
+/// Reads an info dictionary.
+pub fn parse_info(d: [u8]) -> Info fails { Invalid } {
+    try { read_info(d)? } catch {
+        torrent.bencode.Bad { at } => fail Invalid { why: "the torrent's info is damaged (byte $at)" },
+        e => fail e,
+    }
+}
+
+priv fn read_info(d: [u8]) -> Info fails { Invalid, torrent.bencode.Bad } {
+    let name = safe_name(torrent.bencode.text(d, torrent.bencode.need(d, 0, b"name")?)?)?
+    let piece_len = torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"piece length")?)?
+    let .Some(pieces_at) = torrent.bencode.find(d, 0, b"pieces")? else {
+        fail Invalid { why: "this is a v2-only torrent, which isn't supported" }
+    }
+    let hashes = torrent.bencode.text(d, pieces_at)?.to_vec()
+    let files: Vec<File> = []
+    let total: u64 = 0
+    if torrent.bencode.find(d, 0, b"files")? is .Some(list) {
+        for f in torrent.bencode.items(d, list)? {
+            let len = torrent.bencode.uint(d, torrent.bencode.need(d, f, b"length")?)?
+            let path = name.clone()
+            for part in torrent.bencode.items(d, torrent.bencode.need(d, f, b"path")?)? {
+                path.push("/")
+                path.push(safe_name(torrent.bencode.text(d, part)?)?)
+            }
+            if path == name { fail Invalid { why: "a file has no name" } }
+            if len > std.i64.MAX.to_u64() - total { fail Invalid { why: "the torrent is too big" } }
+            files.push(File { path, start: total, len })
+            total += len
+        }
+    } else {
+        total = torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"length")?)?
+        files.push(File { path: name.clone(), start: 0, len: total })
+    }
+    if piece_len == 0 || piece_len > MAX_PIECE { fail Invalid { why: "bad piece length $piece_len" } }
+    if total == 0 { fail Invalid { why: "the torrent is empty" } }
+    if hashes.len() % 20 != 0 || hashes.len() / 20 != (total - 1) / piece_len + 1 {
+        fail Invalid { why: "the number of piece hashes doesn't match the size" }
+    }
+    let private = if torrent.bencode.find(d, 0, b"private")? is .Some(at) { torrent.bencode.uint(d, at)? == 1 } else { false }
+    Info { name, piece_len, hashes, files, total, private, raw: d.to_vec() }
+}
+
+/// A name from a torrent as one path part. A torrent comes from a stranger, so a name that
+/// could reach outside the download folder is refused.
+priv fn safe_name(raw: [u8]) -> str fails { Invalid } {
+    let name = std.text.from_utf8_lossy(raw)
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\0") {
+        fail Invalid { why: "unsafe file name \"$name\"" }
+    }
+    name
+}
+
+/// Reads a magnet link.
+pub fn parse_magnet(link: str) -> Torrent fails { Invalid } {
+    if !link.starts_with("magnet:?") { fail Invalid { why: "not a magnet link" } }
+    let hash: Option<[u8; 20]> = .None
+    let name = ""
+    let trackers: Vec<str> = []
+    let peers: Vec<std.sys.SocketAddr> = []
+    let query = link[8..].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") ?? continue
+        let key = part[..eq]
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut value, part[eq + 1..])
+        if key == "xt" && value.starts_with("urn:btih:") {
+            hash = .Some(parse_hash(value[9..])?)
+        } else if key == "dn" {
+            name = value
+        } else if key == "tr" || key.starts_with("tr.") {
+            add_tracker(mut trackers, value)
+        } else if key == "x.pe" {
+            if (try std.sys.SocketAddr.parse(value)).ok() is .Some(addr) { peers.push(addr) }
+        }
+    }
+    let .Some(info_hash) = hash else { fail Invalid { why: "the magnet link has no BitTorrent v1 hash (xt=urn:btih:...)" } }
+    if name.is_empty() { name = hex(info_hash) }
+    Torrent { info_hash, name, trackers, peers, info: .None }
+}
+
+/// An info hash as 40 hex digits or 32 base32 characters.
+priv fn parse_hash(s: str) -> [u8; 20] fails { Invalid } {
+    let raw = std.bytes.Bytes.new()
+    try {
+        if s.len() == 40 {
+            let _ = raw.push_hex_decoded(s)?
+        } else if s.len() == 32 {
+            raw = std.bytes.Bytes.from_vec(std.enc.base32_decode_vec(s.upper(), .Standard)?)
+        }
+    } catch { std.Malformed { .. } => raw.clear() }
+    if raw.len() != 20 { fail Invalid { why: "bad info hash \"$s\"" } }
+    hash_at(raw, 0)
+}
+
+/// The 20 bytes at `at`.
+pub fn hash_at(d: [u8], at: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20 { out[i] = d[at + i] }
+    out
+}
+
+pub fn hex(d: [u8]) -> str {
+    let s = ""
+    std.enc.push_hex(mut s, d, d.len())
+    s
+}
+
+const TWO_FILES: str = "d8:announce10:http://a/b4:infod5:filesld6:lengthi5e4:pathl1:aeed6:lengthi6e4:pathl3:sub1:beee4:name3:dir12:piece lengthi8e6:pieces40:0123456789012345678901234567890123456789ee"
+
+test "reads a torrent with two files" {
+    let t = parse(TWO_FILES)?
+    let .Some(i) = t.info else { fail Invalid { why: "no info" } }
+    assert i.hashes.len() == 40 && i.total == 11
+    assert i.size_of(0) == 8 && i.size_of(1) == 3
+    assert i.files[1].path == "dir/sub/b" && i.files[1].start == 5
+    assert t.trackers.len() == 1 && t.trackers[0] == "http://a/b"
+    let start = TWO_FILES.find("d5:files")?
+    assert hex(t.info_hash) == hex(std.crypto.sha1(TWO_FILES[start..TWO_FILES.len() - 1]))
+}
+
+test "refuses names that leave the download folder" {
+    for bad in ["2:..", "4:a/bc", "1:.", "0:"] {
+        let evil = TWO_FILES.replace("1:b", bad)
+        assert (try parse(evil)).is_err()
+    }
+    assert (try parse(TWO_FILES.replace("3:dir", "2:.."))).is_err()
+}
+
+test "reads magnet links" {
+    let t = parse_magnet("magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=A+b%21&tr=udp%3A%2F%2Ft.example%3A80&x.pe=10.0.0.1:6881")?
+    assert hex(t.info_hash) == "c12fe1c06bba254a9dc9f519b335aa7c1367a88a"
+    assert t.name == "A b!" && t.trackers[0] == "udp://t.example:80"
+    assert t.peers.len() == 1 && t.info is .None
+    let same = parse_magnet("magnet:?xt=urn:btih:YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK")?
+    assert hex(same.info_hash) == "c12fe1c06bba254a9dc9f519b335aa7c1367a88a"
+    assert (try parse_magnet("magnet:?dn=x")).is_err()
+    assert (try parse_magnet("magnet:?xt=urn:btih:zz")).is_err()
+}

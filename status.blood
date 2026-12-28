@@ -1,0 +1,68 @@
+/// Sizes, times and the progress line.
+namespace torrent.status
+
+/// What the progress line shows. Rates are bytes per second.
+@derive(Copy)
+pub struct Status {
+    total: u64
+    left: u64
+    down_rate: u64
+    up_rate: u64
+    uploaded: u64
+    peers: u64
+}
+
+pub fn bytes(n: u64) -> str {
+    let s = ""
+    if n < 1024 { return "$n B" }
+    let value = n.to_f64() / 1024.0
+    for unit in ["KiB", "MiB", "GiB"] {
+        if value < 1024.0 {
+            s.push_f64(value, 1)
+            s.push(" $unit")
+            return s
+        }
+        value /= 1024.0
+    }
+    s.push_f64(value, 1)
+    s.push(" TiB")
+    s
+}
+
+pub fn duration(seconds: u64) -> str {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60)
+    if h > 99 { "over 4 days" } else if h > 0 { "${h}h ${m}m" } else if m > 0 { "${m}m ${s}s" } else { "${s}s" }
+}
+
+/// Percent with one decimal, rounded down so that 100 means finished.
+priv fn percent(done: u64, total: u64) -> str {
+    let tenths = (done.to_f64() / total.to_f64() * 1000.0).to_u64()
+    if done < total { tenths = std.num.min(tenths, 999) }
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+pub fn line(s: Status) -> str {
+    if s.total == 0 { return "getting the file list from peers  peers ${s.peers}" }
+    let up = bytes(s.up_rate)
+    if s.left == 0 { return "seeding  up $up/s  sent ${bytes(s.uploaded)}  peers ${s.peers}" }
+    let eta = if s.down_rate == 0 { "" } else { "  ${duration(s.left / s.down_rate)} left" }
+    "${percent(s.total - s.left, s.total)} of ${bytes(s.total)}  down ${bytes(s.down_rate)}/s  up $up/s  peers ${s.peers}$eta"
+}
+
+/// `text` cut to fit on one line of a terminal `cols` wide, so that it can be drawn over.
+pub fn fit(text: str, cols: u64) -> str {
+    if text.len() < cols { return text.clone() }
+    text[..text.floor_char_boundary(cols - 1)].clone()
+}
+
+test "long lines are cut between characters" {
+    assert fit("abc", 80) == "abc" && fit("abcdef", 4) == "abc" && fit("ab\u{e9}d", 4) == "ab" && fit("abc", 1) == ""
+}
+
+test "sizes, times and progress" {
+    assert bytes(1023) == "1023 B" && bytes(1536) == "1.5 KiB" && bytes(5_368_709_120) == "5.0 GiB"
+    assert duration(59) == "59s" && duration(61) == "1m 1s" && duration(3725) == "1h 2m"
+    assert percent(9999, 10000) == "99.9%" && percent(10000, 10000) == "100.0%"
+    let s = Status { total: 2048, left: 1024, down_rate: 512, up_rate: 0, uploaded: 0, peers: 3 }
+    assert line(s) == "50.0% of 2.0 KiB  down 512 B/s  up 0 B/s  peers 3  2s left"
+}

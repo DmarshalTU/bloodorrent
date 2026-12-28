@@ -1,0 +1,755 @@
+/// Talks to every peer from one thread: one poll queue, non-blocking sockets, and all of the
+/// download's state in one `Swarm`.
+namespace torrent.swarm
+
+pub struct Options {
+    dir: str
+    seed: bool
+    max_peers: u64
+}
+
+/// Totals the tracker tasks read while the swarm runs.
+pub struct Totals {
+    downloaded: std.sync.Atomic<u64>
+    uploaded: std.sync.Atomic<u64>
+    left: std.sync.Atomic<u64>
+}
+
+/// What a tracker task has to say.
+pub enum News {
+    Peers(Vec<std.sys.SocketAddr>)
+    /// The tracker didn't help, and why.
+    Trouble(str)
+}
+
+@derive(Copy, Eq)
+enum Stage { Connecting, Greeting, Open }
+
+struct Peer {
+    /// Names the peer in poll events; never reused.
+    id: u64
+    fd: i32
+    addr: std.sys.SocketAddr
+    stage: Stage
+    /// We called them, so `addr` can be called again.
+    dialed: bool
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    /// How much of `outbox` is already sent.
+    sent: u64
+    watching_write: bool
+    /// Set when the connection has to go; `sweep` closes it.
+    dead: bool
+    extended: bool
+    hello: torrent.wire.Hello
+    have: Vec<u8>
+    /// `have` is counted in `Pieces.peers_with`.
+    counted: bool
+    chokes_us: bool
+    choked: bool
+    interested: bool
+    wanted: bool
+    /// Blocks we wait for.
+    asked: torrent.pieces.Requests
+    /// How many blocks to have asked for at once, and whether that's still growing with every
+    /// block that comes.
+    depth: u64
+    ramping: bool
+    /// Blocks the peer waits for.
+    wants: torrent.pieces.Requests
+    metadata: std.bytes.Bytes
+    metadata_got: Vec<bool>
+    down_window: u64
+    up_window: u64
+    down_rate: u64
+    up_rate: u64
+    bad_pieces: u64
+    opened: u64
+    heard: u64
+    spoke: u64
+    /// When a block last came, or was first asked for.
+    fed: u64
+    /// Don't look for blocks to ask for before this.
+    retry: u64
+}
+
+pub struct Swarm {
+    info_hash: [u8; 20]
+    peer_id: [u8; 20]
+    port: u16
+    /// False until a magnet link's info arrives; `info`, `store` and `pieces` are empty until then.
+    known: bool
+    info: torrent.metainfo.Info
+    store: torrent.storage.Store
+    pieces: torrent.pieces.Pieces
+    peers: Vec<Peer>
+    /// Addresses to call.
+    queue: Vec<std.sys.SocketAddr>
+    /// Addresses in `queue` or connected.
+    busy: Set<str>
+    failures: Map<str, u64>
+    rng: std.rand.Rng
+    next_id: u64
+    now: u64
+    downloaded: u64
+    uploaded: u64
+    ticks: u64
+    /// The peer unchoked regardless of its speed.
+    lucky: u64
+    /// Why the last tracker that failed did, for when we have no peers.
+    trouble: str
+}
+
+const LISTENER: u64 = 0
+const SIGNALS: u64 = 1
+pub const WAKE: u64 = 2
+const FIRST_PEER: u64 = 3
+const SECOND: u64 = 1_000_000_000
+const DIAL_TIMEOUT: u64 = 6 * SECOND
+const SILENCE_TIMEOUT: u64 = 150 * SECOND
+const DATA_TIMEOUT: u64 = 40 * SECOND
+const KEEP_ALIVE: u64 = 90 * SECOND
+/// Most addresses are dead, and a VPN or proxy can accept a connection before it has reached the
+/// peer, so all that haven't greeted us yet are counted apart from the working ones.
+const MAX_DIALING: u64 = 150
+const MAX_QUEUE: u64 = 2000
+const MAX_FAILURES: u64 = 3
+const UPLOAD_SLOTS: u64 = 8
+const MAX_WANTS: u64 = torrent.wire.OUR_QUEUE
+const FIRST_DEPTH: u64 = 32
+const MAX_DEPTH: u64 = 2000
+/// The most data to hold while the disk catches up.
+const MAX_UNSAVED: u64 = 268_435_456
+/// The most to send to one peer before the others get a turn.
+const MAX_TURN: u64 = 4_194_304
+const MAX_BLOCK: u64 = 131_072
+const OUTBOX_TARGET: u64 = 524_288
+const READ_SIZE: u64 = 262_144
+const MAX_METADATA: u64 = 8_388_608
+/// How much is checked between updates of the progress line.
+const CHECK_BATCH: u64 = 268_435_456
+const MAX_PIECES: u64 = 8_000_000
+
+pub bundle Access = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks }
+
+pub fn new(info_hash: [u8; 20], peer_id: [u8; 20], port: u16, seed: u64) -> Swarm {
+    Swarm {
+        info_hash, peer_id, port, known: false,
+        info: torrent.metainfo.Info { name: "", piece_len: 1, hashes: [], files: [], total: 0, private: false, raw: [] },
+        store: torrent.storage.Store { fds: [] },
+        pieces: torrent.pieces.new(1, 0),
+        peers: [], queue: [], busy: Set.new(), failures: Map.new(),
+        rng: std.rand.seeded(seed), next_id: FIRST_PEER, now: 0, downloaded: 0, uploaded: 0, ticks: 0, lucky: 0, trouble: "",
+    }
+}
+
+/// Opens the files and finds out which pieces are already on disk.
+pub fn begin(mut s: Swarm, move info: torrent.metainfo.Info, dir: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let resuming = false
+    for f in info.files { if f.len > 0 && std.sys.Fs.exists(std.path.join(dir, f.path))? { resuming = true } }
+    s.store = torrent.storage.open(dir, info)?
+    s.pieces = torrent.pieces.new(info.piece_len, info.total)
+    s.info = info
+    s.known = true
+    if resuming {
+        let tty = std.sys.Stdio.is_tty(1)
+        let count = s.pieces.count()
+        let batch = std.num.max(CHECK_BATCH / s.info.piece_len, 16)
+        let first: u64 = 0
+        while first < count {
+            if tty { std.sys.Stdio.write_out("\rchecking what's already here  ${first * 100 / count}%\x1b[K")? }
+            let n = std.num.min(batch, count - first)
+            let found = std.tasks.for_n_bounded(n, std.tasks.Tasks.width()) { i => torrent.storage.check_piece(s.store, s.info, first + i) }
+            for i in 0..n {
+                match found[i] {
+                    .Right => s.pieces.mark_done(first + i)
+                    .Wrong => {}
+                    .Trouble(e) => fail e.clone()
+                }
+            }
+            first += n
+        }
+        if tty { std.sys.Stdio.write_out("\r\x1b[K")? }
+    }
+    for i in 0..s.peers.len() { if s.peers[i].stage == .Open { count_in(mut s, i) } }
+}
+
+pub fn status(s: Swarm) -> torrent.status.Status {
+    let st = torrent.status.Status { total: s.info.total, left: s.pieces.left, down_rate: 0, up_rate: 0, uploaded: s.uploaded, peers: 0 }
+    for p in s.peers {
+        st.down_rate += p.down_rate
+        st.up_rate += p.up_rate
+        if p.stage == .Open { st.peers += 1 }
+    }
+    st
+}
+
+/// The other threads' ends of the swarm.
+pub struct Links {
+    news: view std.sync.Channel<News>
+    jobs: view std.sync.Channel<torrent.storage.Job>
+    results: view std.sync.Channel<torrent.storage.Checked>
+}
+
+/// Runs until the download is finished (true) or the user stops it (false). When seeding, only
+/// the user stops it.
+pub fn run(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, links: Links, totals: Totals, signals: std.sys.SignalWatcher, o: Options) -> bool needs { Access } fails { std.sys.IoError, torrent.metainfo.Invalid } {
+    defer hang_up_all(mut s)
+    if listener >= 0 { std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, .of(.Readable))? }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNALS }, .of(.Readable))? }
+    let ready: Vec<std.sys.PollEvent> = []
+    let next_tick: u64 = 0
+    let tty = std.sys.Stdio.is_tty(1)
+    let was_known = s.known
+    let more = false
+    loop {
+        s.now = std.sys.Clock.now()
+        if s.now >= next_tick {
+            next_tick = s.now + SECOND
+            tick(mut s, o)
+            publish(s, totals)
+            if tty {
+                std.sys.Stdio.write_out("\r${torrent.status.fit(progress(s), width())}\x1b[K")?
+            } else if s.ticks % 10 == 0 {
+                std.sys.Stdio.write_out("${progress(s)}\n")?
+            }
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(if more { 0 } else { SECOND / 4 }))?
+        s.now = std.sys.Clock.now()
+        for ev in ready {
+            if ev.token.raw == LISTENER {
+                accept_all(mut s, mut poll, listener, o)
+            } else if ev.token.raw >= FIRST_PEER {
+                if find_peer(s, ev.token.raw) is .Some(i) { on_event(mut s, mut poll, i, ev, o, links.jobs)? }
+            }
+        }
+        while links.news.try_recv() is .Ok(item) {
+            match item {
+                .Peers(addrs) => { for a in addrs { enqueue(mut s, a) } }
+                .Trouble(why) => s.trouble = why.clone()
+            }
+        }
+        while links.results.try_recv() is .Ok(done) { settle(mut s, done)? }
+        dial(mut s, mut poll, o)
+        more = false
+        for i in 0..s.peers.len() {
+            ask_for_blocks(mut s, i)
+            if serve(mut s, mut poll, i)? { more = true }
+        }
+        sweep(mut s, mut poll)
+        if s.known && !was_known {
+            was_known = true
+            std.sys.Stdio.write_out("${if tty { "\r\x1b[K" } else { "" }}${s.info.name}  ${torrent.status.bytes(s.info.total)}\n")?
+        }
+        let stopped = std.sys.Signals.try_recv(signals)? is .Some(_)
+        let finished = s.known && s.pieces.left == 0 && !o.seed
+        if stopped || finished {
+            publish(s, totals)
+            return finished
+        }
+    }
+}
+
+priv fn progress(s: Swarm) -> str {
+    let st = status(s)
+    if st.peers == 0 && !s.trouble.is_empty() { "waiting for peers  ${s.trouble}" } else { torrent.status.line(st) }
+}
+
+/// The terminal's width.
+priv fn width() -> u64 needs { std.sys.Tty } {
+    let out = std.os.from_raw(1)
+    let cols = try { std.sys.Tty.winsize(out)?.cols.to_u64() } catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move out)
+    if cols == 0 { 80 } else { cols }
+}
+
+priv fn publish(s: Swarm, totals: Totals) {
+    totals.downloaded.store(s.downloaded, .Relaxed)
+    totals.uploaded.store(s.uploaded, .Relaxed)
+    if s.known { totals.left.store(s.pieces.left, .Relaxed) }
+}
+
+priv fn find_peer(s: Swarm, id: u64) -> Option<u64> {
+    for i in 0..s.peers.len() { if s.peers[i].id == id { return .Some(i) } }
+    .None
+}
+
+// Connections
+
+/// Remembers an address to call, unless it's known to be busy or broken.
+pub fn enqueue(mut s: Swarm, addr: std.sys.SocketAddr) {
+    let key = addr.text()
+    if addr.port() == 0 || s.queue.len() >= MAX_QUEUE || s.busy.contains(key) { return }
+    if (s.failures.get_cloned(key) ?? 0) >= MAX_FAILURES { return }
+    s.queue.push(addr)
+    let _ = s.busy.insert(key)
+}
+
+priv fn open_peers(s: Swarm) -> u64 {
+    let n: u64 = 0
+    for p in s.peers { if p.stage == .Open { n += 1 } }
+    n
+}
+
+priv fn dial(mut s: Swarm, mut poll: std.sys.Poller, o: Options) needs { std.sys.Net, std.sys.Poll } {
+    if s.queue.is_empty() || (s.known && s.pieces.left == 0) { return }
+    let working = open_peers(s)
+    let dialing = s.peers.len() - working
+    while dialing < MAX_DIALING && working < o.max_peers && !s.queue.is_empty() {
+        let pick = s.rng.below(s.queue.len())
+        let addr = s.queue.swap_remove(pick) ?? return
+        let fd: i32 = try {
+            match move std.sys.Net.connect_start(addr)? {
+                .Connected { fd } => std.os.into_raw(move fd)
+                .InProgress { fd } => std.os.into_raw(move fd)
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                forget(mut s, addr, true)
+                continue
+            }
+        }
+        // A connected socket reports writable too, so both cases finish in `on_event`.
+        add_peer(mut s, mut poll, fd, addr, true)
+        dialing += 1
+    }
+}
+
+priv fn accept_all(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, o: Options) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: i32 = try {
+            let fd = std.sys.Net.accept_nonblocking(l)?
+            std.os.into_raw(move fd)
+        } catch { std.sys.IoError { .. } => -1 }
+        let _ = std.os.into_raw(move l)
+        if next < 0 { return }
+        // A few more than `max_peers`, so that peers that call us get a chance.
+        if s.peers.len() >= o.max_peers + MAX_DIALING + 10 { close_fd(next); continue }
+        add_peer(mut s, mut poll, next, std.sys.SocketAddr.unspecified(0), false)
+    }
+}
+
+priv fn close_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn add_peer(mut s: Swarm, mut poll: std.sys.Poller, fd: i32, addr: std.sys.SocketAddr, dialed: bool) needs { std.sys.Net, std.sys.Poll } {
+    let id = s.next_id
+    s.next_id += 1
+    let interest = std.sys.Interest.of(if dialed { .Writable } else { .Readable })
+    let ok = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id }, interest)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        close_fd(fd)
+        if dialed { forget(mut s, addr, true) }
+        return
+    }
+    s.peers.push(Peer {
+        id, fd, addr, stage: if dialed { .Connecting } else { .Greeting }, dialed,
+        inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, watching_write: dialed, dead: false,
+        extended: false, hello: torrent.wire.Hello {}, have: [], counted: false,
+        chokes_us: true, choked: true, interested: false, wanted: false,
+        asked: torrent.pieces.Requests.new(), depth: FIRST_DEPTH, ramping: true, wants: torrent.pieces.Requests.new(), metadata: std.bytes.Bytes.new(), metadata_got: [],
+        down_window: 0, up_window: 0, down_rate: 0, up_rate: 0, bad_pieces: 0,
+        opened: s.now, heard: s.now, spoke: s.now, fed: s.now, retry: 0,
+    })
+}
+
+/// Frees an address to be called again when it next turns up.
+priv fn forget(mut s: Swarm, addr: std.sys.SocketAddr, failed: bool) {
+    let key = addr.text()
+    let _ = s.busy.remove(key)
+    if failed {
+        let count = s.failures.get_cloned(key) ?? 0
+        s.failures.insert(key, count + 1)
+    }
+}
+
+/// Closes the connections marked dead.
+priv fn sweep(mut s: Swarm, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let i = s.peers.len()
+    while i > 0 {
+        i -= 1
+        if !s.peers[i].dead { continue }
+        give_back(mut s, i)
+        if s.peers[i].counted { s.pieces.count_peer(s.peers[i].have, false) }
+        std.sys.Poll.deregister(mut poll, s.peers[i].fd) ?? ()
+        close_fd(s.peers[i].fd)
+        if s.peers[i].dialed {
+            let addr = s.peers[i].addr
+            let failed = s.peers[i].stage != .Open || s.peers[i].bad_pieces > 0
+            forget(mut s, addr, failed)
+        }
+        let _ = try s.peers.swap_remove(i)
+    }
+}
+
+priv fn hang_up_all(mut s: Swarm) needs { std.sys.Net } {
+    for p in s.peers { close_fd(p.fd) }
+    s.peers.clear()
+}
+
+/// Returns the blocks a peer hasn't sent, for others to fetch.
+priv fn give_back(mut s: Swarm, i: u64) {
+    for b in s.peers[i].asked.waiting() { s.pieces.release(b) }
+    s.peers[i].asked.clear()
+}
+
+priv fn on_event(mut s: Swarm, mut poll: std.sys.Poller, i: u64, ev: std.sys.PollEvent, o: Options, jobs: std.sync.Channel<torrent.storage.Job>) needs { Access } fails { std.sys.IoError, torrent.metainfo.Invalid } {
+    if s.peers[i].dead { return }
+    let fd = std.os.from_raw(s.peers[i].fd)
+    let ok = try {
+        if s.peers[i].stage == .Connecting {
+            std.sys.Net.connect_finish(fd)?
+            s.peers[i].stage = .Greeting
+            s.peers[i].opened = s.now
+            torrent.wire.push_handshake(mut s.peers[i].outbox, s.info_hash, s.peer_id)
+            true
+        } else if ev.readable || ev.hangup || ev.error {
+            std.sys.Net.recv_upto(fd, mut s.peers[i].inbox, READ_SIZE)? > 0
+        } else {
+            true
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .WouldBlock
+    }
+    let _ = std.os.into_raw(move fd)
+    if !ok { s.peers[i].dead = true; return }
+    if ev.readable {
+        s.peers[i].heard = s.now
+        // The inbox is taken out so that reading from it doesn't lock the rest of the swarm.
+        let inbox = std.mem.replace(mut s.peers[i].inbox, std.bytes.Bytes.new())
+        let used: u64 = try { read_messages(mut s, i, inbox, o, jobs)? } catch {
+            torrent.wire.Broken {} => { s.peers[i].dead = true; inbox.len() }
+            torrent.bencode.Bad { .. } => { s.peers[i].dead = true; inbox.len() }
+            _ => ?
+        }
+        inbox.consume(used)
+        s.peers[i].inbox = inbox
+    }
+}
+
+/// Sends what the socket takes, and watches for room if something is left.
+priv fn flush(mut s: Swarm, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if s.peers[i].dead || s.peers[i].stage == .Connecting { return }
+    let fd = std.os.from_raw(s.peers[i].fd)
+    let ok = try {
+        while s.peers[i].sent < s.peers[i].outbox.len() {
+            let n = std.sys.Net.send_from(fd, s.peers[i].outbox, s.peers[i].sent)?
+            s.peers[i].sent += n
+            s.peers[i].spoke = s.now
+        }
+        true
+    } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+    let _ = std.os.into_raw(move fd)
+    if !ok { s.peers[i].dead = true; return }
+    let sent = s.peers[i].sent
+    s.peers[i].outbox.consume(sent)
+    s.peers[i].sent = 0
+    let waiting = !s.peers[i].outbox.is_empty()
+    if waiting != s.peers[i].watching_write {
+        let interest = std.sys.Interest.of(.Readable)
+        if waiting { interest = interest.with(.Writable) }
+        try { std.sys.Poll.modify(mut poll, s.peers[i].fd, std.sys.Token { raw: s.peers[i].id }, interest)? } catch {
+            std.sys.IoError { .. } => s.peers[i].dead = true
+        }
+        s.peers[i].watching_write = waiting
+    }
+}
+
+// Messages
+
+/// Handles each whole message in `inbox`, and returns how many bytes they took.
+priv fn read_messages(mut s: Swarm, i: u64, inbox: std.bytes.Bytes, o: Options, jobs: std.sync.Channel<torrent.storage.Job>) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, torrent.metainfo.Invalid, torrent.wire.Broken, torrent.bencode.Bad } {
+    let at: u64 = 0
+    if s.peers[i].stage == .Greeting {
+        if inbox.len() < torrent.wire.HANDSHAKE { return 0 }
+        s.peers[i].extended = torrent.wire.read_handshake(inbox, s.info_hash)?
+        // Trackers and other peers list us too.
+        if torrent.wire.same(inbox.view_range(48, 68), s.peer_id) { fail torrent.wire.Broken {} }
+        open_up(mut s, i)
+        at = torrent.wire.HANDSHAKE
+    }
+    while !s.peers[i].dead {
+        let .Some((msg, end)) = torrent.wire.next(inbox, at)? else { break }
+        on_message(mut s, i, msg, inbox, o, jobs)?
+        at = end
+    }
+    at
+}
+
+/// The handshakes are done: says what we have.
+priv fn open_up(mut s: Swarm, i: u64) {
+    if !s.peers[i].dialed { torrent.wire.push_handshake(mut s.peers[i].outbox, s.info_hash, s.peer_id) }
+    s.peers[i].stage = .Open
+    s.peers[i].fed = s.now
+    if s.peers[i].extended { torrent.wire.push_hello(mut s.peers[i].outbox, s.info.raw.len(), s.port) }
+    if s.known {
+        if s.pieces.left < s.info.total { torrent.wire.push_bitfield(mut s.peers[i].outbox, s.pieces.have) }
+        count_in(mut s, i)
+    }
+}
+
+/// Fits what a peer has to the torrent's piece count, and counts it.
+priv fn count_in(mut s: Swarm, i: u64) {
+    let count = s.pieces.count()
+    let bits: Vec<u8> = Vec.filled((count + 7) / 8, 0)
+    for p in 0..count { if torrent.pieces.has_bit(s.peers[i].have, p) { torrent.pieces.set_bit(mut bits, p) } }
+    s.pieces.count_peer(bits, true)
+    s.peers[i].have = bits
+    s.peers[i].counted = true
+    update_interest(mut s, i)
+}
+
+priv fn update_interest(mut s: Swarm, i: u64) {
+    if !s.peers[i].counted { return }
+    let wanted = s.pieces.wants_from(s.peers[i].have)
+    if wanted != s.peers[i].wanted {
+        s.peers[i].wanted = wanted
+        torrent.wire.push_interested(mut s.peers[i].outbox, wanted)
+    }
+}
+
+priv fn on_message(mut s: Swarm, i: u64, msg: torrent.wire.Msg, inbox: std.bytes.Bytes, o: Options, jobs: std.sync.Channel<torrent.storage.Job>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, torrent.metainfo.Invalid, torrent.wire.Broken, torrent.bencode.Bad } {
+    match msg {
+        .KeepAlive | .Unknown => {}
+        .Choke => {
+            s.peers[i].chokes_us = true
+            give_back(mut s, i)
+        }
+        .Unchoke => {
+            s.peers[i].chokes_us = false
+            s.peers[i].retry = 0
+        }
+        .Interested => {
+            s.peers[i].interested = true
+            if s.peers[i].choked && unchoked(s) < UPLOAD_SLOTS { set_choked(mut s, i, false) }
+        }
+        .NotInterested => s.peers[i].interested = false
+        .Have(piece) => on_have(mut s, i, piece)?
+        .Bitfield { from, to } => {
+            if s.peers[i].counted { s.pieces.count_peer(s.peers[i].have, false) }
+            s.peers[i].have = inbox.view_range(from, to).to_vec()
+            if s.known {
+                if to - from != (s.pieces.count() + 7) / 8 { s.peers[i].counted = false; fail torrent.wire.Broken {} }
+                count_in(mut s, i)
+            }
+        }
+        .Request(b) => {
+            let fits = s.known && b.piece < s.pieces.count() && s.pieces.is_done(b.piece) && b.len > 0 && b.len <= MAX_BLOCK
+                && b.begin + b.len <= s.pieces.size_of(b.piece)
+            if fits && !s.peers[i].choked && s.peers[i].wants.len() < MAX_WANTS { s.peers[i].wants.push(b) }
+        }
+        .Cancel(b) => { let _ = s.peers[i].wants.take(b.piece, b.begin) }
+        .Piece { piece, begin, from, to } => on_block(mut s, i, piece, begin, inbox.view_range(from, to), jobs)
+        .Extended { id, from, to } => on_extended(mut s, i, id, inbox.view_range(from, to), o)?
+    }
+}
+
+priv fn on_have(mut s: Swarm, i: u64, piece: u64) fails { torrent.wire.Broken } {
+    if piece >= if s.known { s.pieces.count() } else { MAX_PIECES } { fail torrent.wire.Broken {} }
+    if torrent.pieces.has_bit(s.peers[i].have, piece) { return }
+    while s.peers[i].have.len() <= piece / 8 { s.peers[i].have.push(0) }
+    torrent.pieces.set_bit(mut s.peers[i].have, piece)
+    if !s.peers[i].counted { return }
+    s.pieces.peers_with[piece] += 1
+    if !s.peers[i].wanted && !s.pieces.is_done(piece) { update_interest(mut s, i) }
+}
+
+priv fn on_block(mut s: Swarm, i: u64, piece: u64, begin: u64, data: [u8], jobs: std.sync.Channel<torrent.storage.Job>) {
+    s.downloaded += data.len()
+    s.peers[i].down_window += data.len()
+    s.peers[i].fed = s.now
+    let _ = s.peers[i].asked.take(piece, begin)
+    if s.peers[i].ramping { s.peers[i].depth += 1 }
+    match s.pieces.store(piece, begin, data, s.peers[i].id) {
+        .Unneeded => {}
+        .Kept { shared } => if shared { cancel_copies(mut s, piece, begin) }
+        .Last { k, shared } => {
+            if shared { cancel_copies(mut s, piece, begin) }
+            let data = s.pieces.take_full(k)
+            // The channel has no limit, so this can't wait.
+            let _ = jobs.try_send(torrent.storage.job(s.store, s.info, piece, data))
+        }
+    }
+}
+
+/// Tells other peers we no longer need a block they were asked for.
+priv fn cancel_copies(mut s: Swarm, piece: u64, begin: u64) {
+    for i in 0..s.peers.len() {
+        if s.peers[i].asked.take(piece, begin) {
+            let len = std.num.min(torrent.metainfo.BLOCK, s.pieces.size_of(piece) - begin)
+            torrent.wire.push_cancel(mut s.peers[i].outbox, torrent.wire.Block { piece, begin, len })
+        }
+    }
+}
+
+/// Takes in a worker's verdict on a piece.
+priv fn settle(mut s: Swarm, move done: torrent.storage.Checked) fails { std.sys.IoError } {
+    if done.trouble is .Some(e) { fail e.clone() }
+    let (piece, good) = (done.piece, done.good)
+    let senders = s.pieces.settle(piece, good, done.data)
+    for i in 0..s.peers.len() {
+        if good {
+            if s.peers[i].stage == .Open { torrent.wire.push_have(mut s.peers[i].outbox, piece) }
+        } else if senders.contains(s.peers[i].id) {
+            // One sender is certainly to blame; among several it takes a few bad pieces to tell.
+            s.peers[i].bad_pieces += 1
+            if senders.len() == 1 || s.peers[i].bad_pieces >= 3 { s.peers[i].dead = true }
+        }
+    }
+}
+
+priv fn on_extended(mut s: Swarm, i: u64, id: u8, d: [u8], o: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, torrent.metainfo.Invalid, torrent.bencode.Bad } {
+    if id == 0 {
+        s.peers[i].hello = torrent.wire.read_hello(d)?
+        let h = s.peers[i].hello
+        if !s.known && h.metadata_id != 0 && h.metadata_len > 0 && h.metadata_len <= MAX_METADATA {
+            let parts = (h.metadata_len - 1) / torrent.metainfo.BLOCK + 1
+            s.peers[i].metadata = std.bytes.Bytes.zeroed(h.metadata_len)
+            s.peers[i].metadata_got = Vec.filled(parts, false)
+            for part in 0..parts { torrent.wire.push_metadata_request(mut s.peers[i].outbox, h.metadata_id, part) }
+        }
+    } else if id == torrent.wire.OUR_PEX {
+        if !s.info.private { for a in torrent.wire.read_pex(d)? { enqueue(mut s, a) } }
+    } else if id == torrent.wire.OUR_METADATA {
+        let m = torrent.wire.read_metadata(d)?
+        if m.kind == 0 { send_metadata(mut s, i, m.part) }
+        if m.kind == 1 && !s.known { on_metadata(mut s, i, m.part, d[m.data..], o)? }
+    }
+}
+
+priv fn send_metadata(mut s: Swarm, i: u64, part: u64) {
+    let id = s.peers[i].hello.metadata_id
+    if id == 0 { return }
+    let total = s.info.raw.len()
+    if part >= (total + torrent.metainfo.BLOCK - 1) / torrent.metainfo.BLOCK {
+        torrent.wire.push_metadata_reject(mut s.peers[i].outbox, id, part)
+        return
+    }
+    let start = part * torrent.metainfo.BLOCK
+    let end = std.num.min(start + torrent.metainfo.BLOCK, total)
+    torrent.wire.push_metadata_part(mut s.peers[i].outbox, id, part, total, s.info.raw.view_of()[start..end])
+}
+
+/// Keeps a part of the info dictionary. Each peer's parts are kept apart, so one that sends
+/// rubbish can't spoil another's.
+priv fn on_metadata(mut s: Swarm, i: u64, part: u64, data: [u8], o: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, torrent.metainfo.Invalid } {
+    if part >= s.peers[i].metadata_got.len() { return }
+    let start = part * torrent.metainfo.BLOCK
+    let end = std.num.min(start + torrent.metainfo.BLOCK, s.peers[i].metadata.len())
+    if data.len() != end - start { return }
+    let room = s.peers[i].metadata.slice_mut(start, end)
+    let _ = room.copy_from(data)
+    s.peers[i].metadata_got[part] = true
+    if s.peers[i].metadata_got.contains(false) { return }
+    let whole = std.mem.replace(mut s.peers[i].metadata, std.bytes.Bytes.new())
+    s.peers[i].metadata_got.clear()
+    if !torrent.wire.same(std.crypto.sha1(whole), s.info_hash) { s.peers[i].dead = true; return }
+    begin(mut s, torrent.metainfo.parse_info(whole)?, o.dir)?
+}
+
+// Requests and uploads
+
+/// Keeps `depth` requests with a peer, so that it always has something to send.
+priv fn ask_for_blocks(mut s: Swarm, i: u64) {
+    if s.peers[i].dead || s.peers[i].chokes_us || !s.peers[i].wanted || s.now < s.peers[i].retry { return }
+    if s.pieces.checking.len() * s.info.piece_len > MAX_UNSAVED { return }
+    let depth = std.num.min(s.peers[i].depth, std.num.clamp(s.peers[i].hello.reqq, 1, MAX_DEPTH))
+    // A few at once, not one for each block that comes.
+    if s.peers[i].asked.len() > 0 && s.peers[i].asked.len() + std.num.min(depth / 8, 16) > depth { return }
+    while s.peers[i].asked.len() < depth {
+        let .Some(b) = s.pieces.next(s.peers[i].have, s.peers[i].asked, mut s.rng) else {
+            s.peers[i].retry = s.now + SECOND / 4
+            return
+        }
+        if s.peers[i].asked.len() == 0 { s.peers[i].fed = s.now }
+        s.peers[i].asked.push(b)
+        torrent.wire.push_request(mut s.peers[i].outbox, b)
+    }
+}
+
+/// Sends a peer what's queued and the blocks it waits for, until its socket is full. True if
+/// there's more to send and the socket still has room.
+priv fn serve(mut s: Swarm, mut poll: std.sys.Poller, i: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let turn: u64 = 0
+    loop {
+        while s.peers[i].outbox.len() < OUTBOX_TARGET {
+            let .Some(b) = s.peers[i].wants.pop() else { break }
+            torrent.wire.push_piece_head(mut s.peers[i].outbox, b)
+            torrent.storage.read(s.store, s.info, b.piece * s.info.piece_len + b.begin, b.len, mut s.peers[i].outbox)?
+            s.uploaded += b.len
+            s.peers[i].up_window += b.len
+        }
+        turn += s.peers[i].outbox.len()
+        flush(mut s, mut poll, i)
+        if s.peers[i].dead || !s.peers[i].outbox.is_empty() || s.peers[i].wants.len() == 0 { return false }
+        if turn > MAX_TURN { return true }
+    }
+}
+
+priv fn unchoked(s: Swarm) -> u64 {
+    let n: u64 = 0
+    for p in s.peers { if !p.choked && p.interested { n += 1 } }
+    n
+}
+
+priv fn set_choked(mut s: Swarm, i: u64, on: bool) {
+    if s.peers[i].choked == on { return }
+    s.peers[i].choked = on
+    if on { s.peers[i].wants.clear() }
+    torrent.wire.push_choke(mut s.peers[i].outbox, on)
+}
+
+/// Uploads go to the peers that send us most (or take most, once we're done), and to one picked
+/// at random so that new peers get a start.
+priv fn choose_uploads(mut s: Swarm) {
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..s.peers.len() {
+        if !s.peers[i].interested || s.peers[i].dead { continue }
+        ranked.push((if s.pieces.left == 0 { s.peers[i].up_rate } else { s.peers[i].down_rate }, i))
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    if s.ticks % 30 == 0 || find_peer(s, s.lucky) is .None {
+        s.lucky = if ranked.is_empty() { 0 } else { s.peers[ranked[s.rng.below(ranked.len())].1].id }
+    }
+    let free = UPLOAD_SLOTS - 1
+    for r in ranked {
+        let lucky = s.peers[r.1].id == s.lucky
+        set_choked(mut s, r.1, !lucky && free == 0)
+        if !lucky && free > 0 { free -= 1 }
+    }
+}
+
+/// Once a second: speeds, timeouts and upload slots.
+priv fn tick(mut s: Swarm, o: Options) {
+    let complete = s.known && s.pieces.left == 0
+    let working = open_peers(s)
+    for i in 0..s.peers.len() {
+        let before = s.peers[i].down_rate
+        s.peers[i].down_rate = (before * 3 + s.peers[i].down_window) / 4
+        // Once a peer stops getting faster, three seconds' worth of requests is enough.
+        if s.peers[i].down_window <= before + before / 10 && s.peers[i].asked.len() > 0 { s.peers[i].ramping = false }
+        if !s.peers[i].ramping {
+            s.peers[i].depth = std.num.clamp(std.num.max(s.peers[i].down_rate, s.peers[i].down_window) * 3 / torrent.metainfo.BLOCK, FIRST_DEPTH, MAX_DEPTH)
+        }
+        s.peers[i].up_rate = (s.peers[i].up_rate * 3 + s.peers[i].up_window) / 4
+        s.peers[i].down_window = 0
+        s.peers[i].up_window = 0
+        if s.peers[i].stage != .Open {
+            if s.now - s.peers[i].opened > DIAL_TIMEOUT { s.peers[i].dead = true }
+            continue
+        }
+        update_interest(mut s, i)
+        let stalled = s.peers[i].asked.len() > 0 && s.now - s.peers[i].fed > DATA_TIMEOUT
+        let silent = s.now - s.peers[i].heard > SILENCE_TIMEOUT
+        // Neither side needs the other.
+        let useless = s.known && !s.peers[i].wanted && !s.peers[i].interested && s.now - s.peers[i].opened > 30 * SECOND
+            && (complete || (working >= o.max_peers && !s.queue.is_empty()))
+        if stalled || silent || useless { s.peers[i].dead = true }
+        if s.now - s.peers[i].spoke > KEEP_ALIVE { torrent.wire.push_keep_alive(mut s.peers[i].outbox) }
+    }
+    if s.ticks % 10 == 0 { choose_uploads(mut s) }
+    s.ticks += 1
+}

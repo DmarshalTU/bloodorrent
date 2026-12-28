@@ -1,0 +1,347 @@
+/// Which pieces we have, which are on their way, and what to ask each peer for next.
+namespace torrent.pieces
+
+/// The blocks one side of a connection waits for, oldest first. They're nearly always settled
+/// in that order, so the front is a position instead of shifting the rest each time.
+pub struct Requests { blocks: Vec<torrent.wire.Block>, front: u64 }
+
+pub fn Requests.new() -> Requests { Requests { blocks: [], front: 0 } }
+pub fn Requests.len(r: Requests) -> u64 { r.blocks.len() - r.front }
+pub fn Requests.push(mut r: Requests, b: torrent.wire.Block) { r.blocks.push(b) }
+pub fn Requests.waiting(r: Requests) -> [torrent.wire.Block] from { r } { r.blocks.view_of()[r.front..] }
+
+pub fn Requests.clear(mut r: Requests) {
+    r.blocks.clear()
+    r.front = 0
+}
+
+pub fn Requests.pop(mut r: Requests) -> Option<torrent.wire.Block> {
+    if r.len() == 0 { return .None }
+    let b = r.blocks[r.front]
+    r.front += 1
+    if r.front == r.blocks.len() {
+        r.clear()
+    } else if r.front >= 1024 {
+        let rest = r.waiting().to_vec()
+        r.blocks = rest
+        r.front = 0
+    }
+    .Some(b)
+}
+
+/// Takes out the block at `begin` in `piece`. False if it isn't waited for.
+pub fn Requests.take(mut r: Requests, piece: u64, begin: u64) -> bool {
+    for i in r.front..r.blocks.len() {
+        if r.blocks[i].piece == piece && r.blocks[i].begin == begin {
+            r.blocks[i] = r.blocks[r.front]
+            let _ = r.pop()
+            return true
+        }
+    }
+    false
+}
+
+/// A piece being downloaded.
+pub struct Active {
+    piece: u64
+    data: std.bytes.Bytes
+    /// For each block: how many peers were asked for it, or `GOT`.
+    blocks: Vec<u8>
+    /// No block before this one is unasked.
+    first_free: u64
+    /// Blocks still to come.
+    left: u64
+    /// The peers that sent blocks, to know whom to blame if the hash is wrong.
+    senders: Vec<u64>
+}
+
+struct Checking { piece: u64, senders: Vec<u64> }
+
+pub struct Pieces {
+    piece_len: u64
+    total: u64
+    /// One bit for each piece we have, first piece in the highest bit, as peers expect it.
+    have: Vec<u8>
+    state: Vec<u8>
+    /// How many connected peers have each piece.
+    peers_with: Vec<u32>
+    active: Vec<Active>
+    /// Complete pieces whose hash is being checked, and who sent them.
+    checking: Vec<Checking>
+    /// Used piece buffers, kept to save allocating and clearing new ones.
+    spare: Vec<std.bytes.Bytes>
+    /// Pieces we neither have nor started.
+    untouched: u64
+    /// Bytes in the pieces we don't have.
+    left: u64
+}
+
+const GOT: u8 = 255
+/// Near the end, at most this many peers are asked for the same block.
+const MAX_COPIES: u8 = 3
+/// Near the end, only peers with fewer requests than this are given copies, so that fast peers
+/// don't fetch everything twice.
+const NEARLY_IDLE: u64 = 4
+
+const MISSING: u8 = 0
+const ACTIVE: u8 = 1
+const DONE: u8 = 2
+const CHECKING: u8 = 3
+const MAX_SPARE: u64 = 16
+
+pub fn new(piece_len: u64, total: u64) -> Pieces {
+    let count = (total + piece_len - 1) / piece_len
+    Pieces {
+        piece_len, total,
+        have: Vec.filled((count + 7) / 8, 0),
+        state: Vec.filled(count, MISSING),
+        peers_with: Vec.filled(count, 0),
+        active: [], checking: [], spare: [], untouched: count, left: total,
+    }
+}
+
+pub fn has_bit(bits: [u8], i: u64) -> bool { i / 8 < bits.len() && (bits[i / 8] >> (7 - i % 8).to_u8()) & 1 == 1 }
+
+pub fn set_bit(mut bits: Vec<u8>, i: u64) {
+    let one: u8 = 1
+    bits[i / 8] |= one << (7 - i % 8).to_u8()
+}
+
+pub fn Pieces.count(p: Pieces) -> u64 { p.state.len() }
+pub fn Pieces.size_of(p: Pieces, piece: u64) -> u64 { std.num.min(p.piece_len, p.total - piece * p.piece_len) }
+pub fn Pieces.is_done(p: Pieces, piece: u64) -> bool { p.state[piece] == DONE }
+
+/// Marks a piece as on disk.
+pub fn Pieces.mark_done(mut p: Pieces, piece: u64) {
+    if p.state[piece] == MISSING { p.untouched -= 1 }
+    p.state[piece] = DONE
+    set_bit(mut p.have, piece)
+    p.left -= p.size_of(piece)
+}
+
+/// Counts a peer's pieces in (`joined`) or out.
+pub fn Pieces.count_peer(mut p: Pieces, bits: [u8], joined: bool) {
+    for i in 0..p.count() {
+        if has_bit(bits, i) { if joined { p.peers_with[i] += 1 } else { p.peers_with[i] -= 1 } }
+    }
+}
+
+/// Whether a peer with these pieces has one we don't.
+pub fn Pieces.wants_from(p: Pieces, bits: [u8]) -> bool {
+    for i in 0..std.num.min(bits.len(), p.have.len()) {
+        if bits[i] & ~p.have[i] != 0 { return true }
+    }
+    false
+}
+
+/// The next block to ask a peer for, counted as asked. Started pieces are finished first, then
+/// the rarest piece the peer has is started. Once every block has been asked for, slow ones are
+/// asked for again from other peers.
+pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, mut rng: std.rand.Rng) -> Option<torrent.wire.Block> {
+    for k in 0..p.active.len() {
+        if !has_bit(bits, p.active[k].piece) { continue }
+        if p.free_block(k) is .Some(b) { return .Some(p.ask(k, b)) }
+    }
+    if p.untouched > 0 {
+        let .Some(piece) = p.rarest(bits, mut rng) else { return .None }
+        let size = p.size_of(piece)
+        let blocks = (size + torrent.metainfo.BLOCK - 1) / torrent.metainfo.BLOCK
+        p.state[piece] = ACTIVE
+        p.untouched -= 1
+        p.active.push(Active {
+            piece, data: p.buffer(size), blocks: Vec.filled(blocks, 0),
+            first_free: 0, left: blocks, senders: [],
+        })
+        return .Some(p.ask(p.active.len() - 1, 0))
+    }
+    if asked.len() >= NEARLY_IDLE { return .None }
+    let best: Option<(u64, u64)> = .None
+    let fewest = MAX_COPIES
+    for k in 0..p.active.len() {
+        if !has_bit(bits, p.active[k].piece) { continue }
+        for b in 0..p.active[k].blocks.len() {
+            let copies = p.active[k].blocks[b]
+            if copies < fewest && !was_asked(asked, p.active[k].piece, b * torrent.metainfo.BLOCK) {
+                fewest = copies
+                best = .Some((k, b))
+            }
+        }
+    }
+    if best is .Some(found) { .Some(p.ask(found.0, found.1)) } else { .None }
+}
+
+priv fn was_asked(asked: Requests, piece: u64, begin: u64) -> bool {
+    for b in asked.waiting() { if b.piece == piece && b.begin == begin { return true } }
+    false
+}
+
+priv fn Pieces.buffer(mut p: Pieces, size: u64) -> std.bytes.Bytes {
+    if size == p.piece_len {
+        if (try p.spare.pop()).ok() is .Some(b) { return b }
+    }
+    std.bytes.Bytes.zeroed(size)
+}
+
+priv fn Pieces.free_block(mut p: Pieces, k: u64) -> Option<u64> {
+    let b = p.active[k].first_free
+    while b < p.active[k].blocks.len() && p.active[k].blocks[b] != 0 { b += 1 }
+    p.active[k].first_free = b
+    if b < p.active[k].blocks.len() { .Some(b) } else { .None }
+}
+
+priv fn Pieces.ask(mut p: Pieces, k: u64, b: u64) -> torrent.wire.Block {
+    p.active[k].blocks[b] += 1
+    let begin = b * torrent.metainfo.BLOCK
+    let piece = p.active[k].piece
+    torrent.wire.Block { piece, begin, len: std.num.min(torrent.metainfo.BLOCK, p.size_of(piece) - begin) }
+}
+
+/// The unstarted piece fewest peers have, picked at random among equals so that peers don't all
+/// fetch the same one.
+priv fn Pieces.rarest(p: Pieces, bits: [u8], mut rng: std.rand.Rng) -> Option<u64> {
+    let best: Option<u64> = .None
+    let fewest = std.u32.MAX
+    let ties: u64 = 0
+    for i in 0..p.count() {
+        if p.state[i] != MISSING || p.peers_with[i] > fewest || !has_bit(bits, i) { continue }
+        if p.peers_with[i] < fewest {
+            fewest = p.peers_with[i]
+            ties = 0
+        }
+        ties += 1
+        if rng.below(ties) == 0 { best = .Some(i) }
+    }
+    best
+}
+
+priv fn Pieces.find_active(p: Pieces, piece: u64) -> Option<u64> {
+    for k in 0..p.active.len() { if p.active[k].piece == piece { return .Some(k) } }
+    .None
+}
+
+/// Gives back a block a peer won't send.
+pub fn Pieces.release(mut p: Pieces, b: torrent.wire.Block) {
+    let .Some(k) = p.find_active(b.piece) else { return }
+    let i = b.begin / torrent.metainfo.BLOCK
+    if p.active[k].blocks[i] == GOT || p.active[k].blocks[i] == 0 { return }
+    p.active[k].blocks[i] -= 1
+    if p.active[k].blocks[i] == 0 { p.active[k].first_free = std.num.min(p.active[k].first_free, i) }
+}
+
+/// What became of a block that arrived.
+@derive(Copy, Eq, Show)
+pub enum Stored {
+    /// We didn't need it.
+    Unneeded
+    /// Kept. If `shared`, other peers were asked for it too.
+    Kept { shared: bool }
+    /// Kept, and it was the last one of `active[k]`.
+    Last { k: u64, shared: bool }
+}
+
+pub fn Pieces.store(mut p: Pieces, piece: u64, begin: u64, data: [u8], sender: u64) -> Stored {
+    let .Some(k) = p.find_active(piece) else { return .Unneeded }
+    let size = p.size_of(piece)
+    let i = begin / torrent.metainfo.BLOCK
+    if begin % torrent.metainfo.BLOCK != 0 || begin >= size || data.len() != std.num.min(torrent.metainfo.BLOCK, size - begin) { return .Unneeded }
+    if p.active[k].blocks[i] == GOT { return .Unneeded }
+    let shared = p.active[k].blocks[i] > 1
+    p.active[k].blocks[i] = GOT
+    let room = p.active[k].data.slice_mut(begin, begin + data.len())
+    let _ = room.copy_from(data)
+    if !p.active[k].senders.contains(sender) { p.active[k].senders.push(sender) }
+    p.active[k].left -= 1
+    if p.active[k].left == 0 { .Last { k, shared } } else { .Kept { shared } }
+}
+
+/// Takes the data of the complete piece `active[k]` out, to be checked and saved.
+pub fn Pieces.take_full(mut p: Pieces, k: u64) -> std.bytes.Bytes {
+    let a = p.active.swap_remove(k) ?? return std.bytes.Bytes.new()
+    p.state[a.piece] = CHECKING
+    p.checking.push(Checking { piece: a.piece, senders: a.senders.clone() })
+    a.data
+}
+
+/// Ends the check of a piece: it's on disk if `good`, and has to be fetched again if not.
+/// Returns who sent it.
+pub fn Pieces.settle(mut p: Pieces, piece: u64, good: bool, move data: std.bytes.Bytes) -> Vec<u64> {
+    let senders: Vec<u64> = []
+    for k in 0..p.checking.len() {
+        if p.checking[k].piece == piece {
+            senders = p.checking[k].senders.clone()
+            let _ = try p.checking.swap_remove(k)
+            break
+        }
+    }
+    p.state[piece] = MISSING
+    p.untouched += 1
+    if good { p.mark_done(piece) }
+    if data.len() == p.piece_len && p.spare.len() < MAX_SPARE { p.spare.push(data) }
+    senders
+}
+
+test "the rarest piece comes first, and started pieces are finished" {
+    let p = new(32768, 32768 * 3)
+    let rng = std.rand.seeded(1)
+    p.count_peer(b"\xe0", true)
+    p.count_peer(b"\xa0", true)
+    let none = Requests.new()
+    let .Some(a) = p.next(b"\xe0", none, mut rng) else { fail std.NotFound {} }
+    let .Some(b) = p.next(b"\xe0", none, mut rng) else { fail std.NotFound {} }
+    assert a.piece == 1 && a.begin == 0
+    assert b.piece == 1 && b.begin == 16384
+    let .Some(c) = p.next(b"\xa0", none, mut rng) else { fail std.NotFound {} }
+    assert c.piece != 1
+    assert p.next(b"\x00", none, mut rng) is .None
+}
+
+test "a piece finishes, and a released block is asked for again" {
+    let p = new(20000, 20000)
+    let rng = std.rand.seeded(1)
+    let asked = Requests.new()
+    for _ in 0..2 {
+        let .Some(b) = p.next(b"\x80", asked, mut rng) else { fail std.NotFound {} }
+        asked.push(b)
+    }
+    assert asked.waiting()[1].len == 20000 - 16384
+    assert p.next(b"\x80", asked, mut rng) is .None
+    p.release(asked.waiting()[0])
+    asked.clear()
+    let .Some(again) = p.next(b"\x80", asked, mut rng) else { fail std.NotFound {} }
+    assert again.begin == 0
+    let full: Vec<u8> = Vec.filled(16384, 7)
+    let tail: Vec<u8> = Vec.filled(20000 - 16384, 8)
+    assert p.store(0, 5, full, 1) == .Unneeded
+    assert p.store(0, 0, tail, 1) == .Unneeded
+    assert p.store(0, 0, full, 1) == .Kept { shared: false }
+    assert p.store(0, 0, full, 1) == .Unneeded
+    assert p.store(0, 16384, tail, 1) == .Last { k: 0, shared: false }
+    assert p.active[0].data.view_of()[16383] == 7 && p.active[0].data.view_of()[16384] == 8
+    let data = p.take_full(0)
+    assert p.next(b"\x80", asked, mut rng) is .None
+    assert p.settle(0, true, data) == [1]
+    assert p.left == 0 && p.is_done(0) && !p.wants_from(b"\x80")
+}
+
+test "the last blocks are asked for from several peers, and a bad piece starts over" {
+    let p = new(16384, 16384)
+    let rng = std.rand.seeded(1)
+    let nothing = Requests.new()
+    for _ in 0..3 { assert p.next(b"\x80", nothing, mut rng) is .Some(_) }
+    assert p.next(b"\x80", nothing, mut rng) is .None
+    let data: Vec<u8> = Vec.filled(16384, 1)
+    assert p.store(0, 0, data, 9) == .Last { k: 0, shared: true }
+    let bad = p.take_full(0)
+    assert p.settle(0, false, bad) == [9]
+    assert p.left == 16384 && p.untouched == 1
+    assert p.next(b"\x80", nothing, mut rng) is .Some(_)
+}
+
+test "requests are settled in any order" {
+    let r = Requests.new()
+    for i in 0..3000 { r.push(torrent.wire.Block { piece: i, begin: 0, len: 1 }) }
+    assert r.take(1, 0) && !r.take(1, 0) && !r.take(5, 1)
+    let sum: u64 = 0
+    while r.pop() is .Some(b) { sum += b.piece }
+    assert sum == 2999 * 3000 / 2 - 1 && r.len() == 0
+}

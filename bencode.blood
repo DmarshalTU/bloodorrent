@@ -1,0 +1,119 @@
+/// Bencode, read in place: values are named by their offset in the input, so nothing is copied
+/// and the exact bytes of a value (needed for the info hash) are always at hand.
+namespace torrent.bencode
+
+/// The input isn't valid bencode, or a value has the wrong type, at byte `at`.
+@derive(Copy, Eq, Show)
+pub struct Bad { at: u64 }
+
+const MAX_DEPTH: u64 = 64
+
+/// The offset just past the value that starts at `at`.
+pub fn skip(d: [u8], at: u64) -> u64 fails { Bad } { skip_at(d, at, 0)? }
+
+priv fn skip_at(d: [u8], at: u64, depth: u64) -> u64 fails { Bad } {
+    if at >= d.len() || depth > MAX_DEPTH { fail Bad { at } }
+    let c = d[at]
+    if c == 'i' {
+        let start = if at + 1 < d.len() && d[at + 1] == '-' { at + 2 } else { at + 1 }
+        return number(d, start, 'e')?.1
+    }
+    if c == 'l' || c == 'd' {
+        let next = at + 1
+        while next < d.len() && d[next] != 'e' {
+            if c == 'd' { next = text_end(d, next)? }
+            next = skip_at(d, next, depth + 1)?
+        }
+        if next >= d.len() { fail Bad { at: next } }
+        return next + 1
+    }
+    text_end(d, at)?
+}
+
+/// Decimal digits from `at` up to `stop`: the value, and the offset past `stop`.
+priv fn number(d: [u8], at: u64, stop: u8) -> (u64, u64) fails { Bad } {
+    let value: u64 = 0
+    let next = at
+    while next < d.len() && d[next] >= '0' && d[next] <= '9' {
+        if value > 900_000_000_000_000_000 { fail Bad { at } }
+        value = value * 10 + (d[next] - '0').to_u64()
+        next += 1
+    }
+    if next == at || next >= d.len() || d[next] != stop { fail Bad { at: next } }
+    (value, next + 1)
+}
+
+/// The start and end of the bytes of the string at `at`.
+priv fn text_span(d: [u8], at: u64) -> (u64, u64) fails { Bad } {
+    let (len, start) = number(d, at, ':')?
+    if len > d.len() - start { fail Bad { at } }
+    (start, start + len)
+}
+
+priv fn text_end(d: [u8], at: u64) -> u64 fails { Bad } { text_span(d, at)?.1 }
+
+/// The bytes of the string at `at`.
+pub fn text(d: [u8], at: u64) -> [u8] from { d } fails { Bad } {
+    let (start, end) = text_span(d, at)?
+    d[start..end]
+}
+
+/// The integer at `at`, which can't be negative.
+pub fn uint(d: [u8], at: u64) -> u64 fails { Bad } {
+    if at >= d.len() || d[at] != 'i' { fail Bad { at } }
+    number(d, at + 1, 'e')?.0
+}
+
+/// Where the value for `key` starts in the dictionary at `at`.
+pub fn find(d: [u8], at: u64, key: [u8]) -> Option<u64> fails { Bad } {
+    if at >= d.len() || d[at] != 'd' { fail Bad { at } }
+    let next = at + 1
+    while next < d.len() && d[next] != 'e' {
+        let value = text_end(d, next)?
+        if std.bytes.cmp(text(d, next)?, key) is .Equal { return .Some(value) }
+        next = skip(d, value)?
+    }
+    .None
+}
+
+/// Like `find`, for a key that has to be there.
+pub fn need(d: [u8], at: u64, key: [u8]) -> u64 fails { Bad } {
+    find(d, at, key)? ?? fail Bad { at }
+}
+
+/// Where each item of the list at `at` starts.
+pub fn items(d: [u8], at: u64) -> Vec<u64> fails { Bad } {
+    if at >= d.len() || d[at] != 'l' { fail Bad { at } }
+    let found: Vec<u64> = []
+    let next = at + 1
+    while next < d.len() && d[next] != 'e' {
+        found.push(next)
+        next = skip(d, next)?
+    }
+    if next >= d.len() { fail Bad { at: next } }
+    found
+}
+
+test "reads values out of a dictionary" {
+    let d = b"d3:agei36e4:listli1e2:xye4:name3:Adae"
+    assert uint(d, need(d, 0, b"age")?)? == 36
+    assert std.bytes.to_str(text(d, need(d, 0, b"name")?)?)? == "Ada"
+    let list = items(d, need(d, 0, b"list")?)?
+    assert list.len() == 2 && uint(d, list[0])? == 1
+    assert find(d, 0, b"none")? is .None
+    assert skip(d, 0)? == d.len()
+}
+
+priv fn is_bad(d: [u8]) -> bool { (try skip(d, 0)).is_err() }
+
+test "refuses broken input" {
+    assert is_bad(b"")
+    assert is_bad(b"i12")
+    assert is_bad(b"ie")
+    assert is_bad(b"5:abc")
+    assert is_bad(b"li1e")
+    assert is_bad(b"d1:ae")
+    assert is_bad(b"99999999999999999999:a")
+    let deep: Vec<u8> = Vec.filled(200, 'l')
+    assert is_bad(deep)
+}

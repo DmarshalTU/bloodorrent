@@ -1,0 +1,79 @@
+/// A speed limit shared by every torrent.
+namespace torrent.limiter
+
+/// Bytes can be taken as long as the budget isn't used up. It fills at `rate` bytes a second.
+pub struct Limiter {
+    /// 0 means no limit.
+    rate: std.sync.Atomic<u64>
+    budget: std.sync.Atomic<i64>
+    filled: std.sync.Atomic<u64>
+}
+
+const SECOND: u64 = 1_000_000_000
+const FILL_EVERY: u64 = 10_000_000
+/// Enough for one block, or nothing could be sent at low rates.
+const LEAST_BURST: u64 = 32_768
+
+pub fn new(rate: u64) -> Limiter {
+    Limiter { rate: std.sync.Atomic.new(rate), budget: std.sync.Atomic.new(0), filled: std.sync.Atomic.new(0) }
+}
+
+pub fn Limiter.set(l: Limiter, rate: u64) { l.rate.store(rate, .Relaxed) }
+pub fn Limiter.is_on(l: Limiter) -> bool { l.rate.load(.Relaxed) != 0 }
+
+/// Takes `want` bytes if there's any budget left. It can go below zero, which later bytes make
+/// up for, so a large block isn't stuck behind a small budget.
+pub fn Limiter.take(l: Limiter, now: u64, want: u64) -> bool {
+    let rate = l.rate.load(.Relaxed)
+    if rate == 0 { return true }
+    let last = l.filled.load(.Relaxed)
+    if now > last && now - last >= FILL_EVERY {
+        let (_, ours) = l.filled.compare_exchange(last, now, .Relaxed, .Relaxed)
+        if ours {
+            let span = std.num.min(now - last, SECOND / 4)
+            let more = (rate.to_f64() * span.to_f64() / SECOND.to_f64()).to_i64()
+            let most = std.num.max(rate / 4, LEAST_BURST).to_i64()
+            let had = l.budget.fetch_add(more, .Relaxed)
+            if had + more > most { l.budget.store(most, .Relaxed) }
+        }
+    }
+    if l.budget.load(.Relaxed) <= 0 { return false }
+    let _ = l.budget.fetch_sub(want.to_i64(), .Relaxed)
+    true
+}
+
+/// Returns bytes that were taken but not used.
+pub fn Limiter.give(l: Limiter, bytes: u64) {
+    if l.is_on() { let _ = l.budget.fetch_add(bytes.to_i64(), .Relaxed) }
+}
+
+/// Reads a speed such as `500K`, `1.5M` or `2000000` in bytes per second. `0` is no limit.
+pub fn parse(text: str) -> Option<u64> {
+    let t = text.trim().upper()
+    let scale = 1.0
+    for (unit, size) in [("K", 1024.0), ("M", 1048576.0), ("G", 1073741824.0)] {
+        if t.ends_with(unit) {
+            scale = size
+            t = t[..t.len() - 1].clone()
+            break
+        }
+    }
+    let n = std.num.parse_f64(t.trim()) ?? return .None
+    if n >= 0.0 && n < 1000000000000.0 { .Some((n * scale).to_u64()) } else { .None }
+}
+
+test "speeds are read" {
+    assert parse("500K") == .Some(512000) && parse("1.5m") == .Some(1572864) && parse("42") == .Some(42) && parse("0") == .Some(0)
+    assert parse("fast") is .None && parse("-1") is .None && parse("") is .None
+}
+
+test "only the rate gets through" {
+    let l = new(1_000_000)
+    let sent: u64 = 0
+    for ms in 1..=5000 {
+        while l.take(ms * 1_000_000, 16384) { sent += 16384 }
+    }
+    assert sent > 4_900_000 && sent < 5_400_000
+    l.set(0)
+    assert l.take(1, 1_000_000_000)
+}
