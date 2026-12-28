@@ -1,5 +1,5 @@
 /// A speed limit shared by every torrent.
-namespace torrent.limiter
+namespace bloodorrent.limiter
 
 /// Bytes can be taken as long as the budget isn't used up. It fills at `rate` bytes a second.
 pub struct Limiter {

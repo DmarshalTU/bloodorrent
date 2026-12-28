@@ -1,6 +1,6 @@
 /// The peer protocol's bytes: the handshake, messages and the extension messages used for
 /// magnet links. No sockets here.
-namespace torrent.wire
+namespace bloodorrent.wire
 
 pub const HANDSHAKE: u64 = 68
 const PROTOCOL: [u8; 20] = b"\x13BitTorrent protocol"
@@ -144,7 +144,7 @@ priv fn push_extended(mut out: std.bytes.Bytes, id: u8, head: str, tail: [u8]) {
 /// Says which extension messages we take, and how long the info dictionary is if we have it.
 pub fn push_hello(mut out: std.bytes.Bytes, metadata_len: u64, port: u16) {
     let size = if metadata_len > 0 { "13:metadata_sizei${metadata_len}e" } else { "" }
-    push_extended(mut out, 0, "d1:md11:ut_metadatai${OUR_METADATA}e6:ut_pexi${OUR_PEX}ee${size}1:pi${port}e4:reqqi${OUR_QUEUE}e1:v13:Blood torrente", b"")
+    push_extended(mut out, 0, "d1:md11:ut_metadatai${OUR_METADATA}e6:ut_pexi${OUR_PEX}ee${size}1:pi${port}e4:reqqi${OUR_QUEUE}e1:v17:Bloodorrent 0.2.0e", b"")
 }
 
 /// What a peer said in its extension handshake.
@@ -157,13 +157,13 @@ pub struct Hello {
     reqq: u64 = 250
 }
 
-pub fn read_hello(d: [u8]) -> Hello fails { torrent.bencode.Bad } {
+pub fn read_hello(d: [u8]) -> Hello fails { bloodorrent.bencode.Bad } {
     let hello = Hello {}
-    if torrent.bencode.find(d, 0, b"m")? is .Some(m) {
-        if torrent.bencode.find(d, m, b"ut_metadata")? is .Some(at) { hello.metadata_id = torrent.bencode.uint(d, at)?.to_u8() }
+    if bloodorrent.bencode.find(d, 0, b"m")? is .Some(m) {
+        if bloodorrent.bencode.find(d, m, b"ut_metadata")? is .Some(at) { hello.metadata_id = bloodorrent.bencode.uint(d, at)?.to_u8() }
     }
-    if torrent.bencode.find(d, 0, b"metadata_size")? is .Some(at) { hello.metadata_len = torrent.bencode.uint(d, at)? }
-    if torrent.bencode.find(d, 0, b"reqq")? is .Some(at) { hello.reqq = torrent.bencode.uint(d, at)? }
+    if bloodorrent.bencode.find(d, 0, b"metadata_size")? is .Some(at) { hello.metadata_len = bloodorrent.bencode.uint(d, at)? }
+    if bloodorrent.bencode.find(d, 0, b"reqq")? is .Some(at) { hello.reqq = bloodorrent.bencode.uint(d, at)? }
     hello
 }
 
@@ -184,19 +184,19 @@ pub fn push_metadata_reject(mut out: std.bytes.Bytes, id: u8, part: u64) {
 @derive(Copy, Eq, Show)
 pub struct Metadata { kind: u64, part: u64, data: u64 }
 
-pub fn read_metadata(d: [u8]) -> Metadata fails { torrent.bencode.Bad } {
+pub fn read_metadata(d: [u8]) -> Metadata fails { bloodorrent.bencode.Bad } {
     Metadata {
-        kind: torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"msg_type")?)?,
-        part: torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"piece")?)?,
-        data: torrent.bencode.skip(d, 0)?,
+        kind: bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, 0, b"msg_type")?)?,
+        part: bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, 0, b"piece")?)?,
+        data: bloodorrent.bencode.skip(d, 0)?,
     }
 }
 
 /// The addresses another peer knows about.
-pub fn read_pex(d: [u8]) -> Vec<std.sys.SocketAddr> fails { torrent.bencode.Bad } {
+pub fn read_pex(d: [u8]) -> Vec<std.sys.SocketAddr> fails { bloodorrent.bencode.Bad } {
     let found: Vec<std.sys.SocketAddr> = []
-    if torrent.bencode.find(d, 0, b"added")? is .Some(at) { push_peers(mut found, torrent.bencode.text(d, at)?) }
-    if torrent.bencode.find(d, 0, b"added6")? is .Some(at) { push_peers6(mut found, torrent.bencode.text(d, at)?) }
+    if bloodorrent.bencode.find(d, 0, b"added")? is .Some(at) { push_peers(mut found, bloodorrent.bencode.text(d, at)?) }
+    if bloodorrent.bencode.find(d, 0, b"added6")? is .Some(at) { push_peers6(mut found, bloodorrent.bencode.text(d, at)?) }
     found
 }
 

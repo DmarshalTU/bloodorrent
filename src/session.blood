@@ -1,5 +1,5 @@
 /// One torrent from start to end: its swarm, and the tasks that find peers and save pieces.
-namespace torrent.session
+namespace bloodorrent.session
 
 /// What to download, and how.
 pub struct Task {
@@ -7,8 +7,8 @@ pub struct Task {
     id: u64
     /// See `Links.stop`.
     run: u64
-    torrent: torrent.metainfo.Torrent
-    options: torrent.swarm.Options
+    torrent: bloodorrent.metainfo.Torrent
+    options: bloodorrent.swarm.Options
     port: u16
     use_dht: bool
     /// Where DHT nodes are remembered.
@@ -17,11 +17,11 @@ pub struct Task {
 
 /// What all torrents share with whoever runs them.
 pub struct Shared {
-    reports: std.sync.Channel<torrent.swarm.Report>
+    reports: std.sync.Channel<bloodorrent.swarm.Report>
     /// Indexed by `Task.id`.
     stops: Vec<std.sync.Atomic<u64>>
-    down: torrent.limiter.Limiter
-    up: torrent.limiter.Limiter
+    down: bloodorrent.limiter.Limiter
+    up: bloodorrent.limiter.Limiter
 }
 
 /// Threads that check and save pieces.
@@ -33,29 +33,29 @@ const GOODBYE_TIMEOUT_MS: u64 = 2_000
 /// say that we have everything.
 const LEFT_UNKNOWN: u64 = 16_384
 
-pub bundle Access = { torrent.swarm.Access, torrent.tracker.Access, std.tasks.Tasks }
+pub bundle Access = { bloodorrent.swarm.Access, bloodorrent.tracker.Access, std.tasks.Tasks }
 
 /// Runs a torrent until it's finished or stopped. The last report is always `Ended`.
-pub fn run(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: torrent.limiter.Limiter, up: torrent.limiter.Limiter) needs { Access } {
+pub fn run(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter) needs { Access } {
     let end = try { download(t, reports, stop, down, up)? } catch {
         std.sys.IoError { path, kind } => failed(if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" })
-        torrent.metainfo.Invalid { why } => failed(why.clone())
+        bloodorrent.metainfo.Invalid { why } => failed(why.clone())
         std.os.Errno { .. } => failed("no random numbers")
     }
-    let _ = reports.try_send(torrent.swarm.Report { id: t.id, event: end })
+    let _ = reports.try_send(bloodorrent.swarm.Report { id: t.id, event: end })
 }
 
-priv fn failed(move why: str) -> torrent.swarm.Event { .Ended { finished: false, trouble: why, downloaded: 0, uploaded: 0 } }
+priv fn failed(move why: str) -> bloodorrent.swarm.Event { .Ended { finished: false, trouble: why, downloaded: 0, uploaded: 0 } }
 
-priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: torrent.limiter.Limiter, up: torrent.limiter.Limiter) -> torrent.swarm.Event needs { Access } fails { std.sys.IoError, torrent.metainfo.Invalid, std.os.Errno } {
-    let totals = torrent.swarm.Totals { downloaded: std.sync.Atomic.new(0), uploaded: std.sync.Atomic.new(0), left: std.sync.Atomic.new(LEFT_UNKNOWN) }
-    let news: std.sync.Channel<torrent.swarm.News> = std.sync.Channel.unbounded()
+priv fn download(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter) -> bloodorrent.swarm.Event needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, std.os.Errno } {
+    let totals = bloodorrent.swarm.Totals { downloaded: std.sync.Atomic.new(0), uploaded: std.sync.Atomic.new(0), left: std.sync.Atomic.new(LEFT_UNKNOWN) }
+    let news: std.sync.Channel<bloodorrent.swarm.News> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move news)
-    let jobs: std.sync.Channel<torrent.storage.Job> = std.sync.Channel.unbounded()
+    let jobs: std.sync.Channel<bloodorrent.storage.Job> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
-    let results: std.sync.Channel<torrent.storage.Checked> = std.sync.Channel.unbounded()
+    let results: std.sync.Channel<bloodorrent.storage.Checked> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move results)
-    let links = torrent.swarm.Links { id: t.id, news, jobs, results, reports, totals, stop, run: t.run, down, up }
+    let links = bloodorrent.swarm.Links { id: t.id, news, jobs, results, reports, totals, stop, run: t.run, down, up }
 
     // Two sessions of one torrent would write over each other's files.
     let lock_path = "${t.options.saved}.lock"
@@ -63,7 +63,7 @@ priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop:
     let lock = std.sys.Fs.open(lock_path, .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
     try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
-        std.sys.IoError { kind, .. } if kind is .WouldBlock => fail torrent.metainfo.Invalid { why: "this torrent is already running in another window" }
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => fail bloodorrent.metainfo.Invalid { why: "this torrent is already running in another window" }
         e => fail e
     }
 
@@ -72,22 +72,22 @@ priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop:
     let peer_id = new_peer_id(random)
     let (listener, port) = listen(t.port)
     defer close_listener(listener)
-    let s = torrent.swarm.new(t.torrent.info_hash, peer_id, port, dice.u64_be() ?? 1)
-    defer torrent.storage.close_all(mut s.store)
+    let s = bloodorrent.swarm.new(t.torrent.info_hash, peer_id, port, dice.u64_be() ?? 1)
+    defer bloodorrent.storage.close_all(mut s.store)
     let private = false
     if t.torrent.info is .Some(info) {
         private = info.private
-        if !torrent.swarm.begin(mut s, info.clone(), t.options, links)? { return .Ended { finished: false, trouble: "", downloaded: 0, uploaded: 0 } }
+        if !bloodorrent.swarm.begin(mut s, info.clone(), t.options, links)? { return .Ended { finished: false, trouble: "", downloaded: 0, uploaded: 0 } }
         totals.left.store(s.pieces.missing, .Relaxed)
         if s.pieces.left == 0 && !t.options.seed { return .Ended { finished: true, trouble: "", downloaded: 0, uploaded: 0 } }
     }
-    for a in t.torrent.peers { torrent.swarm.enqueue(mut s, a) }
+    for a in t.torrent.peers { bloodorrent.swarm.enqueue(mut s, a) }
 
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
-    let waker = poll.waker(std.sys.Token { raw: torrent.swarm.WAKE })?
+    let waker = poll.waker(std.sys.Token { raw: bloodorrent.swarm.WAKE })?
     defer waker.release()
-    let us = torrent.tracker.Announce {
+    let us = bloodorrent.tracker.Announce {
         info_hash: t.torrent.info_hash, peer_id, port, downloaded: 0, uploaded: 0,
         left: totals.left.load(.Relaxed), event: .Started,
     }
@@ -100,22 +100,22 @@ priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop:
     let finished = scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..t.torrent.trackers.len() {
-            if !torrent.tracker.is_supported(t.torrent.trackers[i]) { continue }
+            if !bloodorrent.tracker.is_supported(t.torrent.trackers[i]) { continue }
             tasks.push_linear(fork { follow(t.torrent.trackers[i], us, totals, answered[i], news, waker) })
         }
         // Private torrents only allow peers from their own trackers.
         if t.use_dht && !private {
-            tasks.push_linear(fork { torrent.dht.follow(us.info_hash, node_id, open_port, t.dht_cache, news, waker) })
+            tasks.push_linear(fork { bloodorrent.dht.follow(us.info_hash, node_id, open_port, t.dht_cache, news, waker) })
         }
         for _ in 0..std.num.clamp(std.tasks.Tasks.width() - 1, 1, MAX_WORKERS) {
-            tasks.push_linear(fork { torrent.storage.work(jobs, results, waker) })
+            tasks.push_linear(fork { bloodorrent.storage.work(jobs, results, waker) })
         }
         defer join_all(move tasks)
         defer std.tasks.scope_token().cancel()
         defer jobs.close()
-        torrent.swarm.run(mut s, mut poll, listener, links, t.options)?
+        bloodorrent.swarm.run(mut s, mut poll, listener, links, t.options)?
     }
-    torrent.swarm.save(s, t.options)?
+    bloodorrent.swarm.save(s, t.options)?
     let last = now(us, totals, .Stopped)
     // When seeding, `follow` has already told them that the download completed.
     // Those that never answered don't know about us.
@@ -126,9 +126,9 @@ priv fn download(t: Task, reports: std.sync.Channel<torrent.swarm.Report>, stop:
     .Ended { finished, trouble: "", downloaded: s.downloaded, uploaded: s.uploaded }
 }
 
-/// `-BL0100-` and 12 random characters.
+/// `-BO0200-` and 12 random characters.
 priv fn new_peer_id(random: [u8]) -> [u8; 20] {
-    let id: [u8; 20] = b"-BL0100-............"
+    let id: [u8; 20] = b"-BO0200-............"
     for i in 8..20 { id[i] = std.enc.hex_digit_lower(random[i].to_u64() % 16) }
     id
 }
@@ -156,8 +156,8 @@ priv fn close_listener(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn now(us: torrent.tracker.Announce, totals: torrent.swarm.Totals, event: torrent.tracker.Event) -> torrent.tracker.Announce {
-    torrent.tracker.Announce {
+priv fn now(us: bloodorrent.tracker.Announce, totals: bloodorrent.swarm.Totals, event: bloodorrent.tracker.Event) -> bloodorrent.tracker.Announce {
+    bloodorrent.tracker.Announce {
         downloaded: totals.downloaded.load(.Relaxed), uploaded: totals.uploaded.load(.Relaxed),
         left: totals.left.load(.Relaxed), event, ..us
     }
@@ -170,13 +170,13 @@ priv fn short_name(url: str) -> str {
 }
 
 /// Asks one tracker for peers again and again, until the scope is cancelled.
-priv fn follow(url: str, us: torrent.tracker.Announce, totals: torrent.swarm.Totals, answered: std.sync.Atomic<bool>, news: std.sync.Channel<torrent.swarm.News>, waker: std.sys.Waker) needs { torrent.tracker.Access, std.tasks.Tasks } {
-    let event: torrent.tracker.Event = .Started
+priv fn follow(url: str, us: bloodorrent.tracker.Announce, totals: bloodorrent.swarm.Totals, answered: std.sync.Atomic<bool>, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { bloodorrent.tracker.Access, std.tasks.Tasks } {
+    let event: bloodorrent.tracker.Event = .Started
     let was_complete = us.left == 0
     let failures: u64 = 0
     loop {
         let wait: u64 = try {
-            let r = torrent.tracker.announce(url, now(us, totals, event), ANNOUNCE_TIMEOUT_MS)?
+            let r = bloodorrent.tracker.announce(url, now(us, totals, event), ANNOUNCE_TIMEOUT_MS)?
             event = .None
             failures = 0
             answered.store(true, .Relaxed)
@@ -184,7 +184,7 @@ priv fn follow(url: str, us: torrent.tracker.Announce, totals: torrent.swarm.Tot
             r.interval
         } catch {
             // Dead trackers are common, so they're tried less and less often.
-            torrent.tracker.Refused { why } => {
+            bloodorrent.tracker.Refused { why } => {
                 let _ = news.try_send(.Trouble("${short_name(url)}: $why"))
                 failures = std.num.min(failures + 1, 10)
                 10 * failures * failures
@@ -210,8 +210,8 @@ priv fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs {
 }
 
 /// Announces to every tracker on the way out, without holding up the exit for long.
-priv fn tell_all(trackers: Vec<str>, us: torrent.tracker.Announce) needs { torrent.tracker.Access, std.tasks.Tasks } {
+priv fn tell_all(trackers: Vec<str>, us: bloodorrent.tracker.Announce) needs { bloodorrent.tracker.Access, std.tasks.Tasks } {
     std.tasks.par_for(trackers) { url =>
-        let _ = try torrent.tracker.announce(url, us, GOODBYE_TIMEOUT_MS)
+        let _ = try bloodorrent.tracker.announce(url, us, GOODBYE_TIMEOUT_MS)
     }
 }

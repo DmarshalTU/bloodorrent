@@ -1,5 +1,5 @@
 /// Asks trackers, over HTTP(S) and UDP, for peers.
-namespace torrent.tracker
+namespace bloodorrent.tracker
 
 /// The tracker said no, or couldn't be reached.
 @derive(Eq, Show)
@@ -78,7 +78,7 @@ priv fn announce_http(url: str, a: Announce, timeout_ms: u64) -> Reply needs { h
         if !resp.is_ok() && !resp.bytes().starts_with(b"d") { fail Refused { why: "HTTP status ${resp.status}" } }
         read_reply(resp.bytes())?
     } catch {
-        torrent.bencode.Bad { .. } => fail Refused { why: "the reply isn't from a tracker" },
+        bloodorrent.bencode.Bad { .. } => fail Refused { why: "the reply isn't from a tracker" },
         Refused { why } => fail Refused { why },
         // `describe` would print the whole address, which can hold a private key.
         http.ClientError.Request { kind, .. } => fail Refused { why: http_trouble(kind) },
@@ -96,26 +96,26 @@ priv fn http_trouble(kind: http.RequestError) -> str {
     }
 }
 
-priv fn read_reply(d: [u8]) -> Reply fails { Refused, torrent.bencode.Bad } {
-    if torrent.bencode.find(d, 0, b"failure reason")? is .Some(at) {
-        fail Refused { why: std.text.from_utf8_lossy(torrent.bencode.text(d, at)?) }
+priv fn read_reply(d: [u8]) -> Reply fails { Refused, bloodorrent.bencode.Bad } {
+    if bloodorrent.bencode.find(d, 0, b"failure reason")? is .Some(at) {
+        fail Refused { why: std.text.from_utf8_lossy(bloodorrent.bencode.text(d, at)?) }
     }
     let peers: Vec<std.sys.SocketAddr> = []
-    if torrent.bencode.find(d, 0, b"peers")? is .Some(at) {
+    if bloodorrent.bencode.find(d, 0, b"peers")? is .Some(at) {
         if d[at] == 'l' {
-            for p in torrent.bencode.items(d, at)? {
-                let ip = std.text.from_utf8_lossy(torrent.bencode.text(d, torrent.bencode.need(d, p, b"ip")?)?)
-                let port = torrent.bencode.uint(d, torrent.bencode.need(d, p, b"port")?)?
+            for p in bloodorrent.bencode.items(d, at)? {
+                let ip = std.text.from_utf8_lossy(bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, p, b"ip")?)?)
+                let port = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, p, b"port")?)?
                 if port > 0 && port < 65536 {
                     if (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())).ok() is .Some(addr) { peers.push(addr) }
                 }
             }
         } else {
-            torrent.wire.push_peers(mut peers, torrent.bencode.text(d, at)?)
+            bloodorrent.wire.push_peers(mut peers, bloodorrent.bencode.text(d, at)?)
         }
     }
-    if torrent.bencode.find(d, 0, b"peers6")? is .Some(at) { torrent.wire.push_peers6(mut peers, torrent.bencode.text(d, at)?) }
-    let interval = if torrent.bencode.find(d, 0, b"interval")? is .Some(at) { torrent.bencode.uint(d, at)? } else { 1800 }
+    if bloodorrent.bencode.find(d, 0, b"peers6")? is .Some(at) { bloodorrent.wire.push_peers6(mut peers, bloodorrent.bencode.text(d, at)?) }
+    let interval = if bloodorrent.bencode.find(d, 0, b"interval")? is .Some(at) { bloodorrent.bencode.uint(d, at)? } else { 1800 }
     Reply { peers, interval }
 }
 
@@ -188,7 +188,7 @@ priv fn read_udp_reply(d: std.bytes.Bytes, v6: bool) -> Reply fails { Refused } 
     if d.len() < 20 { fail Refused { why: "short reply" } }
     let peers: Vec<std.sys.SocketAddr> = []
     let body = d.view_range(20, d.len())
-    if v6 { torrent.wire.push_peers6(mut peers, body) } else { torrent.wire.push_peers(mut peers, body) }
+    if v6 { bloodorrent.wire.push_peers6(mut peers, body) } else { bloodorrent.wire.push_peers(mut peers, body) }
     Reply { peers, interval: interval.to_u64() }
 }
 
@@ -215,18 +215,18 @@ priv fn ask(fd: std.os.Fd, mut poll: std.sys.Poller, addr: std.sys.SocketAddr, r
             std.sys.IoError { kind, .. } if kind is .WouldBlock => continue,
             e => fail e,
         }
-        if from != addr || answer.len() < 8 || !torrent.wire.same(answer.view_range(4, 8), request.view_range(12, 16)) { continue }
-        if torrent.wire.same(answer.view_range(0, 4), b"\x00\x00\x00\x03") {
+        if from != addr || answer.len() < 8 || !bloodorrent.wire.same(answer.view_range(4, 8), request.view_range(12, 16)) { continue }
+        if bloodorrent.wire.same(answer.view_range(0, 4), b"\x00\x00\x00\x03") {
             fail Refused { why: std.text.from_utf8_lossy(answer.view_range(8, answer.len())) }
         }
-        if torrent.wire.same(answer.view_range(0, 4), request.view_range(8, 12)) { return answer }
+        if bloodorrent.wire.same(answer.view_range(0, 4), request.view_range(8, 12)) { return answer }
     }
 }
 
 priv fn sample() -> Announce {
     Announce {
-        info_hash: torrent.metainfo.hash_at(b"\x12\x34 bcdefghijklmnopqrs", 0),
-        peer_id: torrent.metainfo.hash_at(b"-BL0001-abcdefghijkl", 0),
+        info_hash: bloodorrent.metainfo.hash_at(b"\x12\x34 bcdefghijklmnopqrs", 0),
+        peer_id: bloodorrent.metainfo.hash_at(b"-BL0001-abcdefghijkl", 0),
         port: 6881, downloaded: 1, uploaded: 2, left: 3, event: .Started,
     }
 }
@@ -241,7 +241,7 @@ test "reads both kinds of HTTP peer lists, and refusals" {
     assert compact.interval == 900 && compact.peers[0].text() == "10.0.0.1:6881"
     let listed = read_reply(b"d8:intervali900e5:peersld2:ip8:10.0.0.24:porti80eeee")?
     assert listed.peers.len() == 1 && listed.peers[0].text() == "10.0.0.2:80"
-    let why = try { let _ = read_reply(b"d14:failure reason4:nopee")?; "" } catch { Refused { why } => why, torrent.bencode.Bad { .. } => "bad" }
+    let why = try { let _ = read_reply(b"d14:failure reason4:nopee")?; "" } catch { Refused { why } => why, bloodorrent.bencode.Bad { .. } => "bad" }
     assert why == "nope"
 }
 

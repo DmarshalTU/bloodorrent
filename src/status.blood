@@ -1,5 +1,5 @@
 /// Sizes, times and the progress line.
-namespace torrent.status
+namespace bloodorrent.status
 
 /// What the progress line shows. Rates are bytes per second.
 @derive(Copy)

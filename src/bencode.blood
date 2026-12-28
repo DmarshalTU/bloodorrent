@@ -1,6 +1,6 @@
 /// Bencode, read in place: values are named by their offset in the input, so nothing is copied
 /// and the exact bytes of a value (needed for the info hash) are always at hand.
-namespace torrent.bencode
+namespace bloodorrent.bencode
 
 /// The input isn't valid bencode, or a value has the wrong type, at byte `at`.
 @derive(Copy, Eq, Show)

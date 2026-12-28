@@ -1,15 +1,15 @@
 /// The full-screen view's state: the list of torrents, and what each key does to it. It touches
 /// neither the screen nor the network; what has to happen elsewhere is returned as `Effect`s.
-namespace torrent.view
+namespace bloodorrent.view
 
 pub struct Item { path: str, len: u64 }
 
 pub struct Row {
     /// Names the torrent to its session; never reused.
     id: u64
-    entry: torrent.saved.Entry
+    entry: bloodorrent.saved.Entry
     files: Vec<Item>
-    status: Option<torrent.status.Status>
+    status: Option<bloodorrent.status.Status>
     /// Percent checked, while that's going on.
     checking: Option<u64>
     /// What it's waiting for.
@@ -71,7 +71,7 @@ const FRAME: u64 = 4
 pub const MAX_TORRENTS: u64 = 1000
 
 /// The torrent's files, without the folder that they're all in.
-pub fn items(info: torrent.metainfo.Info) -> Vec<Item> {
+pub fn items(info: bloodorrent.metainfo.Info) -> Vec<Item> {
     let out: Vec<Item> = []
     let folder = "${info.name}/"
     for f in info.files {
@@ -81,7 +81,7 @@ pub fn items(info: torrent.metainfo.Info) -> Vec<Item> {
     out
 }
 
-pub fn new(s: torrent.saved.State) -> State {
+pub fn new(s: bloodorrent.saved.State) -> State {
     let v = State {
         rows: [], cursor: 0, modal: .None, input: tui.TextInputState.single_line(), message: "",
         down: s.down, up: s.up, next_id: 0, height: 24,
@@ -90,18 +90,18 @@ pub fn new(s: torrent.saved.State) -> State {
     v
 }
 
-priv fn State.push_row(mut v: State, e: torrent.saved.Entry) {
+priv fn State.push_row(mut v: State, e: bloodorrent.saved.Entry) {
     v.rows.push(Row {
         id: v.next_id, entry: e.clone(), files: [],
-        status: if e.size == 0 { .None } else { .Some(torrent.status.Status { total: e.size, left: e.left, down_rate: 0, up_rate: 0, uploaded: 0, peers: 0 }) },
+        status: if e.size == 0 { .None } else { .Some(bloodorrent.status.Status { total: e.size, left: e.left, down_rate: 0, up_rate: 0, uploaded: 0, peers: 0 }) },
         checking: .None, note: "", trouble: "",
         run: 0, live: false, again: false, gone: false,
     })
     v.next_id += 1
 }
 
-pub fn State.saved(v: State) -> torrent.saved.State {
-    let list: Vec<torrent.saved.Entry> = []
+pub fn State.saved(v: State) -> bloodorrent.saved.State {
+    let list: Vec<bloodorrent.saved.Entry> = []
     for r in v.rows {
         if r.gone { continue }
         let e = r.entry.clone()
@@ -111,7 +111,7 @@ pub fn State.saved(v: State) -> torrent.saved.State {
         }
         list.push(e)
     }
-    torrent.saved.State { torrents: list, down: v.down, up: v.up }
+    bloodorrent.saved.State { torrents: list, down: v.down, up: v.up }
 }
 
 /// Starts what should be running when the view opens.
@@ -144,7 +144,7 @@ pub fn State.find(v: State, id: u64) -> Option<u64> {
 }
 
 /// Adds a torrent and starts it.
-pub fn State.add(mut v: State, e: torrent.saved.Entry, files: Vec<Item>) -> Vec<Effect> {
+pub fn State.add(mut v: State, e: bloodorrent.saved.Entry, files: Vec<Item>) -> Vec<Effect> {
     let out: Vec<Effect> = []
     for r in v.rows { if r.entry.hash == e.hash && !r.gone { v.message = "${e.name} is already in the list"; return out } }
     if v.next_id >= MAX_TORRENTS { v.message = "the list is full"; return out }
@@ -158,7 +158,7 @@ pub fn State.add(mut v: State, e: torrent.saved.Entry, files: Vec<Item>) -> Vec<
 }
 
 /// Takes in what a session reports.
-pub fn State.on_report(mut v: State, r: torrent.swarm.Report) -> Vec<Effect> {
+pub fn State.on_report(mut v: State, r: bloodorrent.swarm.Report) -> Vec<Effect> {
     let out: Vec<Effect> = []
     let .Some(i) = v.find(r.id) else { return out }
     match r.event {
@@ -260,7 +260,7 @@ priv fn State.on_list_key(mut v: State, code: u32, mut out: Vec<Effect>) {
         return
     }
     if code == 'l' {
-        v.input.set_text("${torrent.limiter.text(v.down)} ${torrent.limiter.text(v.up)}")
+        v.input.set_text("${bloodorrent.limiter.text(v.down)} ${bloodorrent.limiter.text(v.up)}")
         v.modal = .Limits
         return
     }
@@ -337,8 +337,8 @@ priv fn State.on_input_key(mut v: State, code: u32, mods: u8, mut out: Vec<Effec
             }
             let words: Vec<str> = []
             for w in text.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
-            let down: Option<u64> = if words.len() == 2 { torrent.limiter.parse(words[0]) } else { .None }
-            let up: Option<u64> = if words.len() == 2 { torrent.limiter.parse(words[1]) } else { .None }
+            let down: Option<u64> = if words.len() == 2 { bloodorrent.limiter.parse(words[0]) } else { .None }
+            let up: Option<u64> = if words.len() == 2 { bloodorrent.limiter.parse(words[1]) } else { .None }
             if down is .Some(d) {
                 if up is .Some(u) {
                     v.down = d
@@ -393,7 +393,7 @@ pub fn Row.doing(r: Row) -> str {
     if s.total > 0 && s.left == 0 { return if r.entry.seed { "seeding" } else { "finishing" } }
     if s.peers == 0 { return if r.note.is_empty() { "looking for peers" } else { r.note.clone() } }
     if s.total == 0 { return "getting the file list" }
-    if s.down_rate == 0 { "waiting for data" } else { "${torrent.status.duration(s.left / s.down_rate)} left" }
+    if s.down_rate == 0 { "waiting for data" } else { "${bloodorrent.status.duration(s.left / s.down_rate)} left" }
 }
 
 /// Thousandths done.
@@ -406,10 +406,10 @@ pub fn Row.permille(r: Row) -> u64 {
 pub fn Row.details(r: Row) -> str {
     let out = ""
     if r.status is .Some(s) {
-        if s.total > 0 { out.push("${torrent.status.percent(s.total - s.left, s.total)} of ${torrent.status.bytes(s.total)}") }
+        if s.total > 0 { out.push("${bloodorrent.status.percent(s.total - s.left, s.total)} of ${bloodorrent.status.bytes(s.total)}") }
         if r.live && !r.entry.paused {
-            if s.left > 0 || s.total == 0 { out.push("  \u{2193} ${torrent.status.bytes(s.down_rate)}/s") }
-            out.push("  \u{2191} ${torrent.status.bytes(s.up_rate)}/s  ${s.peers} peers")
+            if s.left > 0 || s.total == 0 { out.push("  \u{2193} ${bloodorrent.status.bytes(s.down_rate)}/s") }
+            out.push("  \u{2191} ${bloodorrent.status.bytes(s.up_rate)}/s  ${s.peers} peers")
         }
     }
     if !r.entry.only.is_empty() && !r.files.is_empty() { out.push("  ${r.entry.only.len()} of ${r.files.len()} files") }
@@ -431,14 +431,14 @@ pub fn State.rates(v: State) -> (u64, u64) {
     (down, up)
 }
 
-priv fn entry(hash: str) -> torrent.saved.Entry {
-    torrent.saved.Entry { hash: hash.clone(), name: "name $hash", dir: "/d", trackers: [], peers: [], only: [], seed: false, in_order: false, paused: false, done: false }
+priv fn entry(hash: str) -> bloodorrent.saved.Entry {
+    bloodorrent.saved.Entry { hash: hash.clone(), name: "name $hash", dir: "/d", trackers: [], peers: [], only: [], seed: false, in_order: false, paused: false, done: false }
 }
 
-priv fn two() -> State { new(torrent.saved.State { torrents: [entry("a"), entry("b")], down: 0, up: 0 }) }
+priv fn two() -> State { new(bloodorrent.saved.State { torrents: [entry("a"), entry("b")], down: 0, up: 0 }) }
 
-priv fn report(id: u64, event: torrent.swarm.Event) -> torrent.swarm.Report { torrent.swarm.Report { id, event: event.clone() } }
-priv fn ended(finished: bool) -> torrent.swarm.Event { .Ended { finished, trouble: "", downloaded: 0, uploaded: 0 } }
+priv fn report(id: u64, event: bloodorrent.swarm.Event) -> bloodorrent.swarm.Report { bloodorrent.swarm.Report { id, event: event.clone() } }
+priv fn ended(finished: bool) -> bloodorrent.swarm.Event { .Ended { finished, trouble: "", downloaded: 0, uploaded: 0 } }
 
 test "only what should run is started" {
     let v = two()

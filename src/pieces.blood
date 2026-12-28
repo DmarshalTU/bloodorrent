@@ -1,21 +1,21 @@
 /// Which pieces we have, which are on their way, and what to ask each peer for next.
-namespace torrent.pieces
+namespace bloodorrent.pieces
 
 /// The blocks one side of a connection waits for, oldest first. They're nearly always settled
 /// in that order, so the front is a position instead of shifting the rest each time.
-pub struct Requests { blocks: Vec<torrent.wire.Block>, front: u64 }
+pub struct Requests { blocks: Vec<bloodorrent.wire.Block>, front: u64 }
 
 pub fn Requests.new() -> Requests { Requests { blocks: [], front: 0 } }
 pub fn Requests.len(r: Requests) -> u64 { r.blocks.len() - r.front }
-pub fn Requests.push(mut r: Requests, b: torrent.wire.Block) { r.blocks.push(b) }
-pub fn Requests.waiting(r: Requests) -> [torrent.wire.Block] from { r } { r.blocks.view_of()[r.front..] }
+pub fn Requests.push(mut r: Requests, b: bloodorrent.wire.Block) { r.blocks.push(b) }
+pub fn Requests.waiting(r: Requests) -> [bloodorrent.wire.Block] from { r } { r.blocks.view_of()[r.front..] }
 
 pub fn Requests.clear(mut r: Requests) {
     r.blocks.clear()
     r.front = 0
 }
 
-pub fn Requests.pop(mut r: Requests) -> Option<torrent.wire.Block> {
+pub fn Requests.pop(mut r: Requests) -> Option<bloodorrent.wire.Block> {
     if r.len() == 0 { return .None }
     let b = r.blocks[r.front]
     r.front += 1
@@ -177,7 +177,7 @@ pub fn Pieces.wants_from(p: Pieces, bits: [u8]) -> bool {
 /// The next block to ask a peer for, counted as asked. Started pieces are finished first, then
 /// the rarest piece the peer has is started. Once every block has been asked for, slow ones are
 /// asked for again from other peers.
-pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, mut rng: std.rand.Rng) -> Option<torrent.wire.Block> {
+pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, mut rng: std.rand.Rng) -> Option<bloodorrent.wire.Block> {
     for k in 0..p.active.len() {
         if !has_bit(bits, p.active[k].piece) { continue }
         if p.free_block(k) is .Some(b) { return .Some(p.ask(k, b, now)) }
@@ -185,7 +185,7 @@ pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, mut rng
     if p.untouched > 0 {
         let .Some(piece) = (if p.in_order { p.first(bits) } else { p.rarest(bits, mut rng) }) else { return .None }
         let size = p.size_of(piece)
-        let blocks = (size + torrent.metainfo.BLOCK - 1) / torrent.metainfo.BLOCK
+        let blocks = (size + bloodorrent.metainfo.BLOCK - 1) / bloodorrent.metainfo.BLOCK
         p.state[piece] = ACTIVE
         p.untouched -= 1
         p.active.push(Active {
@@ -201,7 +201,7 @@ pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, mut rng
         if !has_bit(bits, p.active[k].piece) { continue }
         for b in 0..p.active[k].blocks.len() {
             let copies = p.active[k].blocks[b]
-            if copies < fewest && now - p.active[k].since[b] >= LATE && !was_asked(asked, p.active[k].piece, b * torrent.metainfo.BLOCK) {
+            if copies < fewest && now - p.active[k].since[b] >= LATE && !was_asked(asked, p.active[k].piece, b * bloodorrent.metainfo.BLOCK) {
                 fewest = copies
                 best = .Some((k, b))
             }
@@ -229,12 +229,12 @@ priv fn Pieces.free_block(mut p: Pieces, k: u64) -> Option<u64> {
     if b < p.active[k].blocks.len() { .Some(b) } else { .None }
 }
 
-priv fn Pieces.ask(mut p: Pieces, k: u64, b: u64, now: u64) -> torrent.wire.Block {
+priv fn Pieces.ask(mut p: Pieces, k: u64, b: u64, now: u64) -> bloodorrent.wire.Block {
     p.active[k].blocks[b] += 1
     p.active[k].since[b] = now
-    let begin = b * torrent.metainfo.BLOCK
+    let begin = b * bloodorrent.metainfo.BLOCK
     let piece = p.active[k].piece
-    torrent.wire.Block { piece, begin, len: std.num.min(torrent.metainfo.BLOCK, p.size_of(piece) - begin) }
+    bloodorrent.wire.Block { piece, begin, len: std.num.min(bloodorrent.metainfo.BLOCK, p.size_of(piece) - begin) }
 }
 
 /// The unstarted piece fewest peers have, picked at random among equals so that peers don't all
@@ -266,9 +266,9 @@ priv fn Pieces.find_active(p: Pieces, piece: u64) -> Option<u64> {
 }
 
 /// Gives back a block a peer won't send.
-pub fn Pieces.release(mut p: Pieces, b: torrent.wire.Block) {
+pub fn Pieces.release(mut p: Pieces, b: bloodorrent.wire.Block) {
     let .Some(k) = p.find_active(b.piece) else { return }
-    let i = b.begin / torrent.metainfo.BLOCK
+    let i = b.begin / bloodorrent.metainfo.BLOCK
     if p.active[k].blocks[i] == GOT || p.active[k].blocks[i] == 0 { return }
     p.active[k].blocks[i] -= 1
     if p.active[k].blocks[i] == 0 { p.active[k].first_free = std.num.min(p.active[k].first_free, i) }
@@ -288,8 +288,8 @@ pub enum Stored {
 pub fn Pieces.store(mut p: Pieces, piece: u64, begin: u64, data: [u8], sender: u64) -> Stored {
     let .Some(k) = p.find_active(piece) else { return .Unneeded }
     let size = p.size_of(piece)
-    let i = begin / torrent.metainfo.BLOCK
-    if begin % torrent.metainfo.BLOCK != 0 || begin >= size || data.len() != std.num.min(torrent.metainfo.BLOCK, size - begin) { return .Unneeded }
+    let i = begin / bloodorrent.metainfo.BLOCK
+    if begin % bloodorrent.metainfo.BLOCK != 0 || begin >= size || data.len() != std.num.min(bloodorrent.metainfo.BLOCK, size - begin) { return .Unneeded }
     if p.active[k].blocks[i] == GOT { return .Unneeded }
     let shared = p.active[k].blocks[i] > 1
     p.active[k].blocks[i] = GOT
@@ -340,8 +340,8 @@ pub fn Pieces.save_partial(p: Pieces) -> std.bytes.Bytes {
         out.push_u32_be(a.piece.to_u32())
         for b in a.blocks { out.push_byte(if b == GOT { 1 } else { 0 }) }
         for i in 0..a.blocks.len() {
-            let start = i * torrent.metainfo.BLOCK
-            if a.blocks[i] == GOT { out.push_bytes(a.data.view_range(start, std.num.min(start + torrent.metainfo.BLOCK, a.data.len()))) }
+            let start = i * bloodorrent.metainfo.BLOCK
+            if a.blocks[i] == GOT { out.push_bytes(a.data.view_range(start, std.num.min(start + bloodorrent.metainfo.BLOCK, a.data.len()))) }
         }
     }
     out
@@ -352,18 +352,18 @@ pub fn Pieces.save_partial(p: Pieces) -> std.bytes.Bytes {
 pub fn Pieces.load_partial(mut p: Pieces, d: [u8]) {
     let r = std.bytes.Reader.new(d)
     let .Some(mark) = r.take(8) else { return }
-    if !torrent.wire.same(mark, PARTIAL) { return }
+    if !bloodorrent.wire.same(mark, PARTIAL) { return }
     while r.u32_be() is .Some(number) {
         let piece = number.to_u64()
         if piece >= p.count() { return }
         let size = p.size_of(piece)
-        let count = (size + torrent.metainfo.BLOCK - 1) / torrent.metainfo.BLOCK
+        let count = (size + bloodorrent.metainfo.BLOCK - 1) / bloodorrent.metainfo.BLOCK
         let .Some(got) = r.take(count) else { return }
         let a = Active { piece, data: std.bytes.Bytes.zeroed(size), blocks: Vec.filled(count, 0), since: Vec.filled(count, 0), first_free: 0, left: count, senders: [UNKNOWN] }
         for i in 0..count {
             if got[i] != 1 { continue }
-            let start = i * torrent.metainfo.BLOCK
-            let end = std.num.min(start + torrent.metainfo.BLOCK, size)
+            let start = i * bloodorrent.metainfo.BLOCK
+            let end = std.num.min(start + bloodorrent.metainfo.BLOCK, size)
             let .Some(block) = r.take(end - start) else { return }
             let room = a.data.slice_mut(start, end)
             let _ = room.copy_from(block)
@@ -393,7 +393,7 @@ test "unfinished pieces are taken back" {
     assert q.active.len() == 1 && q.untouched == 2 && q.active[0].left == p.active[0].left
     let .Some(next) = q.next(b"\xe0", none, 0, mut rng) else { fail std.NotFound {} }
     assert next.piece == b.piece && next.begin != b.begin
-    assert torrent.wire.same(q.save_partial(), saved)
+    assert bloodorrent.wire.same(q.save_partial(), saved)
     // If the piece turns out bad, the peer that completed it isn't blamed.
     while q.next(b"\xe0", none, 0, mut rng) is .Some(b) {
         if b.piece != q.active[0].piece { break }
@@ -488,7 +488,7 @@ test "the last blocks are asked for from several peers, and a bad piece starts o
 
 test "requests are settled in any order" {
     let r = Requests.new()
-    for i in 0..3000 { r.push(torrent.wire.Block { piece: i, begin: 0, len: 1 }) }
+    for i in 0..3000 { r.push(bloodorrent.wire.Block { piece: i, begin: 0, len: 1 }) }
     assert r.take(1, 0) && !r.take(1, 0) && !r.take(5, 1)
     let sum: u64 = 0
     while r.pop() is .Some(b) { sum += b.piece }

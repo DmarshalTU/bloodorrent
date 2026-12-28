@@ -1,6 +1,6 @@
 /// What a torrent contains: read from a `.torrent` file, or from the metadata peers send for a
 /// magnet link.
-namespace torrent.metainfo
+namespace bloodorrent.metainfo
 
 /// Why a torrent or magnet link can't be used.
 @derive(Eq, Show)
@@ -41,23 +41,23 @@ pub fn Info.size_of(i: Info, p: u64) -> u64 { std.num.min(i.piece_len, i.total -
 /// Reads a `.torrent` file.
 pub fn parse(d: [u8]) -> Torrent fails { Invalid } {
     try { read(d)? } catch {
-        torrent.bencode.Bad { at } => fail Invalid { why: "not a valid .torrent file (byte $at)" },
+        bloodorrent.bencode.Bad { at } => fail Invalid { why: "not a valid .torrent file (byte $at)" },
         e => fail e,
     }
 }
 
-priv fn read(d: [u8]) -> Torrent fails { Invalid, torrent.bencode.Bad } {
-    let at = torrent.bencode.need(d, 0, b"info")?
-    let raw = d[at..torrent.bencode.skip(d, at)?]
+priv fn read(d: [u8]) -> Torrent fails { Invalid, bloodorrent.bencode.Bad } {
+    let at = bloodorrent.bencode.need(d, 0, b"info")?
+    let raw = d[at..bloodorrent.bencode.skip(d, at)?]
     let info = parse_info(raw)?
     let trackers: Vec<str> = []
-    if torrent.bencode.find(d, 0, b"announce-list")? is .Some(list) {
-        for tier in torrent.bencode.items(d, list)? {
-            for url in torrent.bencode.items(d, tier)? { add_tracker(mut trackers, torrent.bencode.text(d, url)?) }
+    if bloodorrent.bencode.find(d, 0, b"announce-list")? is .Some(list) {
+        for tier in bloodorrent.bencode.items(d, list)? {
+            for url in bloodorrent.bencode.items(d, tier)? { add_tracker(mut trackers, bloodorrent.bencode.text(d, url)?) }
         }
     }
-    if torrent.bencode.find(d, 0, b"announce")? is .Some(url) {
-        add_tracker(mut trackers, torrent.bencode.text(d, url)?)
+    if bloodorrent.bencode.find(d, 0, b"announce")? is .Some(url) {
+        add_tracker(mut trackers, bloodorrent.bencode.text(d, url)?)
     }
     Torrent { info_hash: std.crypto.sha1(raw), name: info.name.clone(), trackers, peers: [], info: .Some(info) }
 }
@@ -70,27 +70,27 @@ priv fn add_tracker(mut trackers: Vec<str>, url: [u8]) {
 /// Reads an info dictionary.
 pub fn parse_info(d: [u8]) -> Info fails { Invalid } {
     try { read_info(d)? } catch {
-        torrent.bencode.Bad { at } => fail Invalid { why: "the torrent's info is damaged (byte $at)" },
+        bloodorrent.bencode.Bad { at } => fail Invalid { why: "the torrent's info is damaged (byte $at)" },
         e => fail e,
     }
 }
 
-priv fn read_info(d: [u8]) -> Info fails { Invalid, torrent.bencode.Bad } {
-    let name = safe_name(torrent.bencode.text(d, torrent.bencode.need(d, 0, b"name")?)?)?
-    let piece_len = torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"piece length")?)?
-    let .Some(pieces_at) = torrent.bencode.find(d, 0, b"pieces")? else {
+priv fn read_info(d: [u8]) -> Info fails { Invalid, bloodorrent.bencode.Bad } {
+    let name = safe_name(bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"name")?)?)?
+    let piece_len = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, 0, b"piece length")?)?
+    let .Some(pieces_at) = bloodorrent.bencode.find(d, 0, b"pieces")? else {
         fail Invalid { why: "this is a v2-only torrent, which isn't supported" }
     }
-    let hashes = torrent.bencode.text(d, pieces_at)?.to_vec()
+    let hashes = bloodorrent.bencode.text(d, pieces_at)?.to_vec()
     let files: Vec<File> = []
     let total: u64 = 0
-    if torrent.bencode.find(d, 0, b"files")? is .Some(list) {
-        for f in torrent.bencode.items(d, list)? {
-            let len = torrent.bencode.uint(d, torrent.bencode.need(d, f, b"length")?)?
+    if bloodorrent.bencode.find(d, 0, b"files")? is .Some(list) {
+        for f in bloodorrent.bencode.items(d, list)? {
+            let len = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, f, b"length")?)?
             let path = name.clone()
-            for part in torrent.bencode.items(d, torrent.bencode.need(d, f, b"path")?)? {
+            for part in bloodorrent.bencode.items(d, bloodorrent.bencode.need(d, f, b"path")?)? {
                 path.push("/")
-                path.push(safe_name(torrent.bencode.text(d, part)?)?)
+                path.push(safe_name(bloodorrent.bencode.text(d, part)?)?)
             }
             if path == name { fail Invalid { why: "a file has no name" } }
             if len > std.i64.MAX.to_u64() - total { fail Invalid { why: "the torrent is too big" } }
@@ -98,7 +98,7 @@ priv fn read_info(d: [u8]) -> Info fails { Invalid, torrent.bencode.Bad } {
             total += len
         }
     } else {
-        total = torrent.bencode.uint(d, torrent.bencode.need(d, 0, b"length")?)?
+        total = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, 0, b"length")?)?
         files.push(File { path: name.clone(), start: 0, len: total })
     }
     if piece_len == 0 || piece_len > MAX_PIECE { fail Invalid { why: "bad piece length $piece_len" } }
@@ -106,7 +106,7 @@ priv fn read_info(d: [u8]) -> Info fails { Invalid, torrent.bencode.Bad } {
     if hashes.len() % 20 != 0 || hashes.len() / 20 != (total - 1) / piece_len + 1 {
         fail Invalid { why: "the number of piece hashes doesn't match the size" }
     }
-    let private = if torrent.bencode.find(d, 0, b"private")? is .Some(at) { torrent.bencode.uint(d, at)? == 1 } else { false }
+    let private = if bloodorrent.bencode.find(d, 0, b"private")? is .Some(at) { bloodorrent.bencode.uint(d, at)? == 1 } else { false }
     Info { name, piece_len, hashes, files, total, private, raw: d.to_vec() }
 }
 

@@ -1,7 +1,7 @@
 /// Finds peers without trackers, by asking the nodes of the BitTorrent DHT whose ids are
 /// closest to the info hash. We only ask: queries from others aren't answered, and ours say so
 /// (`ro`), so other nodes don't list us.
-namespace torrent.dht
+namespace bloodorrent.dht
 
 @derive(Copy, Eq)
 enum State { New, Asked, Answered, Failed }
@@ -49,7 +49,7 @@ pub bundle Access = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.
 
 /// Searches again and again until the scope is cancelled, sending the peers it finds to `news`.
 /// `port` is where we take connections, or 0 if we don't.
-pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: std.sync.Channel<torrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } {
+pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } {
     let s = Search { us, target: info_hash, nodes: [], next_query: 0, peers: 0 }
     // Without a cache, the well-known nodes are asked.
     if (try std.sys.Fs.read(cache)).ok() is .Some(d) { take_nodes(mut s, d) }
@@ -78,18 +78,19 @@ pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: st
     }
 }
 
-priv fn search(mut s: Search, port: u16, news: std.sync.Channel<torrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+priv fn search(mut s: Search, port: u16, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
     let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, .of(.Readable))?
-    let start = std.sys.Clock.now()
     let entered = false
     if s.nodes.len() < ANNOUNCE_TO {
         for place in ENTRANCES { if enter(s, fd, place) { entered = true } }
     }
+    // Only now, as looking up the entrances' addresses can take a while.
+    let start = std.sys.Clock.now()
     let ready: Vec<std.sys.PollEvent> = []
     let packet = std.bytes.Bytes.new()
     loop {
@@ -189,10 +190,10 @@ priv fn announce(s: Search, fd: std.os.Fd, port: u16) needs { std.sys.Net } {
 }
 
 /// Takes in an answer: remembers closer nodes, and returns the peers it lists.
-priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.sys.SocketAddr> fails { torrent.bencode.Bad } {
+priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.sys.SocketAddr> fails { bloodorrent.bencode.Bad } {
     let peers: Vec<std.sys.SocketAddr> = []
-    let .Some(r) = torrent.bencode.find(d, 0, b"r")? else { return peers }
-    let t = torrent.bencode.text(d, torrent.bencode.need(d, 0, b"t")?)?
+    let .Some(r) = bloodorrent.bencode.find(d, 0, b"r")? else { return peers }
+    let t = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"t")?)?
     if t.len() != 2 { return peers }
     let query = ((t[0].to_u64() << 8) | t[1].to_u64()).to_u16()
     // Query 0 went to the entrances. Anyone else has to have been asked.
@@ -201,22 +202,22 @@ priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.s
         for n in mut s.nodes {
             if n.state == .Asked && n.query == query && n.addr == from {
                 n.state = .Answered
-                if torrent.bencode.find(d, r, b"token")? is .Some(at) { n.token = torrent.bencode.text(d, at)?.to_vec() }
+                if bloodorrent.bencode.find(d, r, b"token")? is .Some(at) { n.token = bloodorrent.bencode.text(d, at)?.to_vec() }
                 known = true
                 break
             }
         }
         if !known { return peers }
     }
-    if torrent.bencode.find(d, r, b"nodes")? is .Some(at) {
-        let list = torrent.bencode.text(d, at)?
+    if bloodorrent.bencode.find(d, r, b"nodes")? is .Some(at) {
+        let list = bloodorrent.bencode.text(d, at)?
         take_nodes(mut s, list)
     }
-    if torrent.bencode.find(d, r, b"values")? is .Some(at) {
-        for v in torrent.bencode.items(d, at)? {
-            let peer = torrent.bencode.text(d, v)?
-            if peer.len() == 6 { torrent.wire.push_peers(mut peers, peer) }
-            if peer.len() == 18 { torrent.wire.push_peers6(mut peers, peer) }
+    if bloodorrent.bencode.find(d, r, b"values")? is .Some(at) {
+        for v in bloodorrent.bencode.items(d, at)? {
+            let peer = bloodorrent.bencode.text(d, v)?
+            if peer.len() == 6 { bloodorrent.wire.push_peers(mut peers, peer) }
+            if peer.len() == 18 { bloodorrent.wire.push_peers6(mut peers, peer) }
         }
     }
     peers
@@ -227,8 +228,8 @@ priv fn take_nodes(mut s: Search, list: [u8]) {
     for i in 0..list.len() / SAVED {
         let at = i * SAVED
         let found: Vec<std.sys.SocketAddr> = []
-        torrent.wire.push_peers(mut found, list[at + 20..at + SAVED])
-        if !found.is_empty() { remember(mut s, torrent.metainfo.hash_at(list, at), found[0]) }
+        bloodorrent.wire.push_peers(mut found, list[at + 20..at + SAVED])
+        if !found.is_empty() { remember(mut s, bloodorrent.metainfo.hash_at(list, at), found[0]) }
     }
 }
 
@@ -249,7 +250,7 @@ priv fn saved(s: Search) -> std.bytes.Bytes {
 priv fn remember(mut s: Search, id: [u8; 20], addr: std.sys.SocketAddr) {
     let place = s.nodes.len()
     for i in 0..s.nodes.len() {
-        if s.nodes[i].addr == addr || torrent.wire.same(s.nodes[i].id, id) { return }
+        if s.nodes[i].addr == addr || bloodorrent.wire.same(s.nodes[i].id, id) { return }
         if place == s.nodes.len() && closer(id, s.nodes[i].id, s.target) { place = i }
     }
     if place >= MAX_NODES { return }
@@ -297,12 +298,12 @@ test "answers give nodes, peers and a token, but only from nodes we asked" {
     assert on_answer(mut s, stranger, d)?.is_empty() && s.nodes.len() == 1
     let peers = on_answer(mut s, a, d)?
     assert peers.len() == 1 && peers[0].text() == "10.0.0.3:6881"
-    assert s.nodes.len() == 2 && s.nodes[0].state == .Answered && torrent.wire.same(s.nodes[0].token, b"xy")
+    assert s.nodes.len() == 2 && s.nodes[0].state == .Answered && bloodorrent.wire.same(s.nodes[0].token, b"xy")
     assert (try on_answer(mut s, a, b"garbage")).is_err()
 }
 
 test "queries are valid bencode" {
     let q = get_peers(sample(), 0x4142)
-    assert torrent.bencode.skip(q, 0)? == q.len()
-    assert std.bytes.to_str(torrent.bencode.text(q, torrent.bencode.need(q, 0, b"t")?)?)? == "AB"
+    assert bloodorrent.bencode.skip(q, 0)? == q.len()
+    assert std.bytes.to_str(bloodorrent.bencode.text(q, bloodorrent.bencode.need(q, 0, b"t")?)?)? == "AB"
 }

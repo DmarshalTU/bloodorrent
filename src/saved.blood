@@ -1,5 +1,5 @@
-/// What's kept between runs, in `~/.local/state/torrent`.
-namespace torrent.saved
+/// What's kept between runs, in `~/.local/state/bloodorrent`.
+namespace bloodorrent.saved
 
 /// A torrent in the list of the full-screen view. Its info dictionary is in a file of its own.
 @derive(std.Json, Eq, Show)
@@ -26,24 +26,24 @@ pub struct State { torrents: Vec<Entry>, down: u64, up: u64 }
 
 /// The folder. `$XDG_STATE_HOME` moves it.
 pub fn folder() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_STATE_HOME") is .Some(d) { if d.starts_with("/") { return std.path.join(d, "torrent") } }
-    std.path.join(std.sys.Env.var("HOME") ?? ".", ".local/state/torrent")
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(d) { if d.starts_with("/") { return std.path.join(d, "bloodorrent") } }
+    std.path.join(std.sys.Env.var("HOME") ?? ".", ".local/state/bloodorrent")
 }
 
 /// The start of the paths of a torrent's own files.
-pub fn prefix(folder: str, info_hash: [u8]) -> str { std.path.join(folder, torrent.metainfo.hex(info_hash)) }
+pub fn prefix(folder: str, info_hash: [u8]) -> str { std.path.join(folder, bloodorrent.metainfo.hex(info_hash)) }
 
 /// The info dictionary kept for a torrent, if it's there and right.
-pub fn info(folder: str, info_hash: [u8]) -> Option<torrent.metainfo.Info> needs { std.sys.Fs } {
+pub fn info(folder: str, info_hash: [u8]) -> Option<bloodorrent.metainfo.Info> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read("${prefix(folder, info_hash)}.info") ?? return .None
-    if !torrent.wire.same(std.crypto.sha1(raw), info_hash) { return .None }
-    (try torrent.metainfo.parse_info(raw)).ok()
+    if !bloodorrent.wire.same(std.crypto.sha1(raw), info_hash) { return .None }
+    (try bloodorrent.metainfo.parse_info(raw)).ok()
 }
 
 /// Reads a `.torrent` file or a magnet link, completed with what's known from before.
-pub fn load(folder: str, source: str) -> torrent.metainfo.Torrent needs { std.sys.Fs } fails { std.sys.IoError, torrent.metainfo.Invalid } {
-    if !source.starts_with("magnet:") { return torrent.metainfo.parse(std.sys.Fs.read(source)?)? }
-    let t = torrent.metainfo.parse_magnet(source)?
+pub fn load(folder: str, source: str) -> bloodorrent.metainfo.Torrent needs { std.sys.Fs } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    if !source.starts_with("magnet:") { return bloodorrent.metainfo.parse(std.sys.Fs.read(source)?)? }
+    let t = bloodorrent.metainfo.parse_magnet(source)?
     t.info = info(folder, t.info_hash)
     if t.info is .Some(i) { t.name = i.name.clone() }
     t
@@ -56,18 +56,18 @@ pub fn forget(folder: str, hash: str) needs { std.sys.Fs } {
     }
 }
 
-pub fn read(folder: str) -> State needs { std.sys.Fs } fails { std.sys.IoError, torrent.metainfo.Invalid } {
+pub fn read(folder: str) -> State needs { std.sys.Fs } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
     let path = std.path.join(folder, "list.json")
     if !std.sys.Fs.exists(path)? { return State { torrents: [], down: 0, up: 0 } }
     try { std.json.decode<State>(std.sys.Fs.read_text(path)?)? } catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
-        _ => fail torrent.metainfo.Invalid { why: "$path is damaged. Fix it, or delete it to start with an empty list" }
+        _ => fail bloodorrent.metainfo.Invalid { why: "$path is damaged. Fix it, or delete it to start with an empty list" }
     }
 }
 
 /// The torrent of an entry, with its info if that's known.
-pub fn Entry.torrent(e: Entry, folder: str) -> torrent.metainfo.Torrent needs { std.sys.Fs } fails { torrent.metainfo.Invalid } {
-    let t = torrent.metainfo.parse_magnet("magnet:?xt=urn:btih:${e.hash}")?
+pub fn Entry.torrent(e: Entry, folder: str) -> bloodorrent.metainfo.Torrent needs { std.sys.Fs } fails { bloodorrent.metainfo.Invalid } {
+    let t = bloodorrent.metainfo.parse_magnet("magnet:?xt=urn:btih:${e.hash}")?
     t.name = e.name.clone()
     t.trackers = e.trackers.clone()
     for p in e.peers { if (try std.sys.SocketAddr.parse(p)).ok() is .Some(addr) { t.peers.push(addr) } }
@@ -82,7 +82,7 @@ pub fn write(folder: str, s: State) needs { std.sys.Fs } fails { std.sys.IoError
 
 test "the list is read back, and a torrent's files are forgotten" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("torrent")?
+        let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = std.path.join(tmp.path(), "state")
         assert read(dir)?.torrents.is_empty()
@@ -95,6 +95,6 @@ test "the list is read back, and a torrent's files are forgotten" {
         forget(dir, "ab")
         assert !std.sys.Fs.exists("$dir/ab.info")? && std.sys.Fs.exists("$dir/abc.info")?
         std.sys.write_text("$dir/list.json", "{")?
-        assert (try { let _ = read(dir)?; true } catch { torrent.metainfo.Invalid { .. } => false, std.sys.IoError { .. } => true }) == false
+        assert (try { let _ = read(dir)?; true } catch { bloodorrent.metainfo.Invalid { .. } => false, std.sys.IoError { .. } => true }) == false
     }
 }
