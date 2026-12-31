@@ -3,15 +3,27 @@ namespace bloodorrent.pieces
 
 /// The blocks one side of a connection waits for, oldest first. They're nearly always settled
 /// in that order, so the front is a position instead of shifting the rest each time.
-pub struct Requests { blocks: Vec<bloodorrent.wire.Block>, front: u64 }
+pub struct Requests {
+    blocks: Vec<bloodorrent.wire.Block>
+    /// When each was asked for, and how many were waited for then, itself included.
+    marks: Vec<Mark>
+    front: u64
+}
 
-pub fn Requests.new() -> Requests { Requests { blocks: [], front: 0 } }
+@derive(Copy, Eq, Show)
+pub struct Mark { at: u64, place: u64 }
+
+pub fn Requests.new() -> Requests { Requests { blocks: [], marks: [], front: 0 } }
 pub fn Requests.len(r: Requests) -> u64 { r.blocks.len() - r.front }
-pub fn Requests.push(mut r: Requests, b: bloodorrent.wire.Block) { r.blocks.push(b) }
+pub fn Requests.push(mut r: Requests, b: bloodorrent.wire.Block, now: u64) {
+    r.blocks.push(b)
+    r.marks.push(Mark { at: now, place: r.len() })
+}
 pub fn Requests.waiting(r: Requests) -> [bloodorrent.wire.Block] from { r } { r.blocks.view_of()[r.front..] }
 
 pub fn Requests.clear(mut r: Requests) {
     r.blocks.clear()
+    r.marks.clear()
     r.front = 0
 }
 
@@ -23,22 +35,26 @@ pub fn Requests.pop(mut r: Requests) -> Option<bloodorrent.wire.Block> {
         r.clear()
     } else if r.front >= 1024 {
         let rest = r.waiting().to_vec()
+        let marks = r.marks.view_of()[r.front..].to_vec()
         r.blocks = rest
+        r.marks = marks
         r.front = 0
     }
     .Some(b)
 }
 
-/// Takes out the block at `begin` in `piece`. False if it isn't waited for.
-pub fn Requests.take(mut r: Requests, piece: u64, begin: u64) -> bool {
+/// Takes out the block at `begin` in `piece`, if it's waited for.
+pub fn Requests.take(mut r: Requests, piece: u64, begin: u64) -> Option<Mark> {
     for i in r.front..r.blocks.len() {
         if r.blocks[i].piece == piece && r.blocks[i].begin == begin {
+            let mark = r.marks[i]
             r.blocks[i] = r.blocks[r.front]
+            r.marks[i] = r.marks[r.front]
             let _ = r.pop()
-            return true
+            return .Some(mark)
         }
     }
-    false
+    .None
 }
 
 /// A piece being downloaded.
@@ -90,8 +106,6 @@ const MAX_COPIES: u8 = 3
 /// Near the end, only peers with fewer requests than this are given copies, so that fast peers
 /// don't fetch everything twice.
 const NEARLY_IDLE: u64 = 4
-/// A block is late, and worth asking someone else for, after this many nanoseconds.
-const LATE: u64 = 2_000_000_000
 
 const MISSING: u8 = 0
 const ACTIVE: u8 = 1
@@ -176,8 +190,8 @@ pub fn Pieces.wants_from(p: Pieces, bits: [u8]) -> bool {
 
 /// The next block to ask a peer for, counted as asked. Started pieces are finished first, then
 /// the rarest piece the peer has is started. Once every block has been asked for, slow ones are
-/// asked for again from other peers.
-pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, mut rng: std.rand.Rng) -> Option<bloodorrent.wire.Block> {
+/// asked for again from other peers: those that were asked for longer than `late` ago.
+pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, late: u64, mut rng: std.rand.Rng) -> Option<bloodorrent.wire.Block> {
     for k in 0..p.active.len() {
         if !has_bit(bits, p.active[k].piece) { continue }
         if p.free_block(k) is .Some(b) { return .Some(p.ask(k, b, now)) }
@@ -201,7 +215,7 @@ pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, mut rng
         if !has_bit(bits, p.active[k].piece) { continue }
         for b in 0..p.active[k].blocks.len() {
             let copies = p.active[k].blocks[b]
-            if copies < fewest && now - p.active[k].since[b] >= LATE && !was_asked(asked, p.active[k].piece, b * bloodorrent.metainfo.BLOCK) {
+            if copies < fewest && now - p.active[k].since[b] >= late && !was_asked(asked, p.active[k].piece, b * bloodorrent.metainfo.BLOCK) {
                 fewest = copies
                 best = .Some((k, b))
             }
@@ -383,7 +397,7 @@ test "unfinished pieces are taken back" {
     let p = new(40000, 100000)
     let rng = std.rand.seeded(1)
     let none = Requests.new()
-    let .Some(b) = p.next(b"\xe0", none, 0, mut rng) else { fail std.NotFound {} }
+    let .Some(b) = p.next(b"\xe0", none, 0, 2, mut rng) else { fail std.NotFound {} }
     let block: Vec<u8> = Vec.filled(b.len, 5)
     assert p.save_partial().is_empty()
     assert p.store(b.piece, b.begin, block, 1) is .Kept { .. }
@@ -391,11 +405,11 @@ test "unfinished pieces are taken back" {
     let q = new(40000, 100000)
     q.load_partial(saved)
     assert q.active.len() == 1 && q.untouched == 2 && q.active[0].left == p.active[0].left
-    let .Some(next) = q.next(b"\xe0", none, 0, mut rng) else { fail std.NotFound {} }
+    let .Some(next) = q.next(b"\xe0", none, 0, 2, mut rng) else { fail std.NotFound {} }
     assert next.piece == b.piece && next.begin != b.begin
     assert bloodorrent.wire.same(q.save_partial(), saved)
     // If the piece turns out bad, the peer that completed it isn't blamed.
-    while q.next(b"\xe0", none, 0, mut rng) is .Some(b) {
+    while q.next(b"\xe0", none, 0, 2, mut rng) is .Some(b) {
         if b.piece != q.active[0].piece { break }
         let rest: Vec<u8> = Vec.filled(b.len, 6)
         if q.store(b.piece, b.begin, rest, 7) is .Last { .. } { break }
@@ -419,8 +433,8 @@ test "skipped pieces aren't asked for, and pieces can come in order" {
     p.skip(2)
     p.in_order = true
     assert p.left == 32768 && p.wanted() == 32768 && !p.wants_from(b"\xa0") && p.wants_from(b"\x40")
-    let .Some(a) = p.next(b"\xf0", none, 0, mut rng) else { fail std.NotFound {} }
-    let .Some(b) = p.next(b"\xf0", none, 0, mut rng) else { fail std.NotFound {} }
+    let .Some(a) = p.next(b"\xf0", none, 0, 2, mut rng) else { fail std.NotFound {} }
+    let .Some(b) = p.next(b"\xf0", none, 0, 2, mut rng) else { fail std.NotFound {} }
     assert a.piece == 1 && b.piece == 3
     p.mark_done(0)
     assert p.left == 32768 && p.missing == 16384 * 3
@@ -432,13 +446,13 @@ test "the rarest piece comes first, and started pieces are finished" {
     p.count_peer(b"\xe0", true)
     p.count_peer(b"\xa0", true)
     let none = Requests.new()
-    let .Some(a) = p.next(b"\xe0", none, 0, mut rng) else { fail std.NotFound {} }
-    let .Some(b) = p.next(b"\xe0", none, 0, mut rng) else { fail std.NotFound {} }
+    let .Some(a) = p.next(b"\xe0", none, 0, 2, mut rng) else { fail std.NotFound {} }
+    let .Some(b) = p.next(b"\xe0", none, 0, 2, mut rng) else { fail std.NotFound {} }
     assert a.piece == 1 && a.begin == 0
     assert b.piece == 1 && b.begin == 16384
-    let .Some(c) = p.next(b"\xa0", none, 0, mut rng) else { fail std.NotFound {} }
+    let .Some(c) = p.next(b"\xa0", none, 0, 2, mut rng) else { fail std.NotFound {} }
     assert c.piece != 1
-    assert p.next(b"\x00", none, 0, mut rng) is .None
+    assert p.next(b"\x00", none, 0, 2, mut rng) is .None
 }
 
 test "a piece finishes, and a released block is asked for again" {
@@ -446,14 +460,14 @@ test "a piece finishes, and a released block is asked for again" {
     let rng = std.rand.seeded(1)
     let asked = Requests.new()
     for _ in 0..2 {
-        let .Some(b) = p.next(b"\x80", asked, 0, mut rng) else { fail std.NotFound {} }
-        asked.push(b)
+        let .Some(b) = p.next(b"\x80", asked, 0, 2, mut rng) else { fail std.NotFound {} }
+        asked.push(b, 0)
     }
     assert asked.waiting()[1].len == 20000 - 16384
-    assert p.next(b"\x80", asked, 0, mut rng) is .None
+    assert p.next(b"\x80", asked, 0, 2, mut rng) is .None
     p.release(asked.waiting()[0])
     asked.clear()
-    let .Some(again) = p.next(b"\x80", asked, 0, mut rng) else { fail std.NotFound {} }
+    let .Some(again) = p.next(b"\x80", asked, 0, 2, mut rng) else { fail std.NotFound {} }
     assert again.begin == 0
     let full: Vec<u8> = Vec.filled(16384, 7)
     let tail: Vec<u8> = Vec.filled(20000 - 16384, 8)
@@ -464,7 +478,7 @@ test "a piece finishes, and a released block is asked for again" {
     assert p.store(0, 16384, tail, 1) == .Last { k: 0, shared: false }
     assert p.active[0].data.view_of()[16383] == 7 && p.active[0].data.view_of()[16384] == 8
     let data = p.take_full(0)
-    assert p.next(b"\x80", asked, 0, mut rng) is .None
+    assert p.next(b"\x80", asked, 0, 2, mut rng) is .None
     assert p.settle(0, true, data) == [1]
     assert p.left == 0 && p.is_done(0) && !p.wants_from(b"\x80")
 }
@@ -473,23 +487,23 @@ test "the last blocks are asked for from several peers, and a bad piece starts o
     let p = new(16384, 16384)
     let rng = std.rand.seeded(1)
     let nothing = Requests.new()
-    assert p.next(b"\x80", nothing, 0, mut rng) is .Some(_)
+    assert p.next(b"\x80", nothing, 0, 2, mut rng) is .Some(_)
     // Only once it's late.
-    assert p.next(b"\x80", nothing, LATE - 1, mut rng) is .None
-    for i in 1..=2 { assert p.next(b"\x80", nothing, i * LATE, mut rng) is .Some(_) }
-    assert p.next(b"\x80", nothing, 9 * LATE, mut rng) is .None
+    assert p.next(b"\x80", nothing, 1, 2, mut rng) is .None
+    for i in 1..=2 { assert p.next(b"\x80", nothing, i * 2, 2, mut rng) is .Some(_) }
+    assert p.next(b"\x80", nothing, 18, 2, mut rng) is .None
     let data: Vec<u8> = Vec.filled(16384, 1)
     assert p.store(0, 0, data, 9) == .Last { k: 0, shared: true }
     let bad = p.take_full(0)
     assert p.settle(0, false, bad) == [9]
     assert p.left == 16384 && p.untouched == 1
-    assert p.next(b"\x80", nothing, 0, mut rng) is .Some(_)
+    assert p.next(b"\x80", nothing, 0, 2, mut rng) is .Some(_)
 }
 
 test "requests are settled in any order" {
     let r = Requests.new()
-    for i in 0..3000 { r.push(bloodorrent.wire.Block { piece: i, begin: 0, len: 1 }) }
-    assert r.take(1, 0) && !r.take(1, 0) && !r.take(5, 1)
+    for i in 0..3000 { r.push(bloodorrent.wire.Block { piece: i, begin: 0, len: 1 }, i) }
+    assert r.take(1, 0) == .Some(Mark { at: 1, place: 2 }) && r.take(1, 0) is .None && r.take(5, 1) is .None
     let sum: u64 = 0
     while r.pop() is .Some(b) { sum += b.piece }
     assert sum == 2999 * 3000 / 2 - 1 && r.len() == 0

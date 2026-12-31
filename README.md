@@ -76,8 +76,8 @@ Downloading 2 GiB on one machine, next to [libtorrent](https://libtorrent.org), 
 
 | Client | From a libtorrent seeder | From a bloodorrent seeder |
 |---|---|---|
-| **bloodorrent** | **1656 MiB/s** | **2507 MiB/s** |
-| libtorrent | 934 MiB/s | 780 MiB/s |
+| **bloodorrent** | **1663 MiB/s** | **3501 MiB/s** |
+| libtorrent | 1107 MiB/s | 786 MiB/s |
 
 Averages of 3 runs over TCP on a Ryzen 7 7800X3D, with libtorrent 2.1 mostly on its default settings. This compares the clients, not the internet: on real torrents, peers and your connection usually set the pace. To run it yourself with [uv](https://docs.astral.sh/uv/):
 
@@ -121,6 +121,7 @@ blood test    # includes whole downloads over real sockets
 - uTP, encrypted connections, and opening a port on the router (UPnP)
 - BitTorrent v2-only torrents
 - Answering other nodes' DHT queries
+- `https://` trackers that only offer TLS 1.2, such as Ubuntu's; the DHT finds peers for those torrents
 
 Blood is pre-alpha, and its TLS, which `https://` trackers use, hasn't been audited.
 

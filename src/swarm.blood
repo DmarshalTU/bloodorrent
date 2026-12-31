@@ -71,10 +71,10 @@ struct Peer {
     wanted: bool
     /// Blocks we wait for.
     asked: bloodorrent.pieces.Requests
-    /// How many blocks to have asked for at once, and whether that's still growing with every
-    /// block that comes.
-    depth: u64
-    ramping: bool
+    /// Blocks it sends in a second, going by the last ones. 0 until the first comes.
+    pace: u64
+    /// The shortest that a block took to come.
+    delay: u64
     /// Blocks the peer waits for.
     wants: bloodorrent.pieces.Requests
     metadata: std.bytes.Bytes
@@ -122,6 +122,8 @@ pub struct Swarm {
     trouble: str
     /// Bytes of requests that came to nothing, to return to the speed limit.
     unused: u64
+    /// Bytes that came in the last second, on average.
+    rate: u64
 }
 
 const LISTENER: u64 = 0
@@ -140,7 +142,12 @@ const MAX_FAILURES: u64 = 3
 const UPLOAD_SLOTS: u64 = 8
 const MAX_WANTS: u64 = bloodorrent.wire.OUR_QUEUE
 const FIRST_DEPTH: u64 = 32
+const MIN_DEPTH: u64 = 4
 const MAX_DEPTH: u64 = 2000
+/// How much time's worth of blocks to have asked a peer for, besides what's on its way. Less near
+/// the end, where fast peers would run out while slow ones still have a queue.
+const LONGEST_QUEUE: u64 = SECOND
+const SHORTEST_QUEUE: u64 = SECOND / 10
 /// The most data to hold while the disk catches up.
 const MAX_UNSAVED: u64 = 268_435_456
 /// The most to send to one peer before the others get a turn.
@@ -162,7 +169,7 @@ pub fn new(info_hash: [u8; 20], peer_id: [u8; 20], port: u16, seed: u64) -> Swar
         store: bloodorrent.storage.Store { fds: [] },
         pieces: bloodorrent.pieces.new(1, 0), wanted: 0,
         peers: [], queue: [], busy: Set.new(), failures: Map.new(),
-        rng: std.rand.seeded(seed), next_id: FIRST_PEER, now: 0, downloaded: 0, uploaded: 0, ticks: 0, lucky: 0, trouble: "", unused: 0,
+        rng: std.rand.seeded(seed), next_id: FIRST_PEER, now: 0, downloaded: 0, uploaded: 0, ticks: 0, lucky: 0, trouble: "", unused: 0, rate: 0,
     }
 }
 
@@ -262,7 +269,8 @@ pub fn run(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, links: Links, 
     if listener >= 0 { std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, .of(.Readable))? }
     let ready: Vec<std.sys.PollEvent> = []
     let next_tick: u64 = 0
-    let more = false
+    // There may already be someone to call, so the first round doesn't wait.
+    let more = true
     loop {
         s.now = std.sys.Clock.now()
         if s.now >= next_tick {
@@ -270,8 +278,9 @@ pub fn run(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, links: Links, 
             tick(mut s, o)
             publish(s, links)
         }
-        // With a speed limit, the budget has to be looked at more often.
-        let pause = if more { 0 } else if links.down.is_on() || links.up.is_on() { SECOND / 40 } else { SECOND / 4 }
+        // With a speed limit, the budget has to be looked at more often, and near the end, whether blocks are late.
+        let ending = s.known && s.pieces.untouched == 0 && s.pieces.left > 0
+        let pause = if more { 0 } else if links.down.is_on() || links.up.is_on() { SECOND / 40 } else if ending { SECOND / 20 } else { SECOND / 4 }
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(pause))?
         s.now = std.sys.Clock.now()
         for ev in ready {
@@ -394,7 +403,7 @@ priv fn add_peer(mut s: Swarm, mut poll: std.sys.Poller, fd: i32, addr: std.sys.
         inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, watching_write: dialed, dead: false,
         extended: false, hello: bloodorrent.wire.Hello {}, have: [], counted: false,
         chokes_us: true, choked: true, interested: false, wanted: false,
-        asked: bloodorrent.pieces.Requests.new(), depth: FIRST_DEPTH, ramping: true, wants: bloodorrent.pieces.Requests.new(), metadata: std.bytes.Bytes.new(), metadata_got: [],
+        asked: bloodorrent.pieces.Requests.new(), pace: 0, delay: std.u64.MAX, wants: bloodorrent.pieces.Requests.new(), metadata: std.bytes.Bytes.new(), metadata_got: [],
         down_window: 0, up_window: 0, down_rate: 0, up_rate: 0, bad_pieces: 0,
         opened: s.now, heard: s.now, spoke: s.now, fed: s.now, retry: 0,
     })
@@ -586,7 +595,7 @@ priv fn on_message(mut s: Swarm, i: u64, msg: bloodorrent.wire.Msg, inbox: std.b
         .Request(b) => {
             let fits = s.known && b.piece < s.pieces.count() && s.pieces.is_done(b.piece) && b.len > 0 && b.len <= MAX_BLOCK
                 && b.begin + b.len <= s.pieces.size_of(b.piece)
-            if fits && !s.peers[i].choked && s.peers[i].wants.len() < MAX_WANTS { s.peers[i].wants.push(b) }
+            if fits && !s.peers[i].choked && s.peers[i].wants.len() < MAX_WANTS { s.peers[i].wants.push(b, s.now) }
         }
         .Cancel(b) => { let _ = s.peers[i].wants.take(b.piece, b.begin) }
         .Piece { piece, begin, from, to } => on_block(mut s, i, piece, begin, inbox.view_range(from, to), links.jobs)
@@ -608,8 +617,7 @@ priv fn on_block(mut s: Swarm, i: u64, piece: u64, begin: u64, data: [u8], jobs:
     s.downloaded += data.len()
     s.peers[i].down_window += data.len()
     s.peers[i].fed = s.now
-    let _ = s.peers[i].asked.take(piece, begin)
-    if s.peers[i].ramping { s.peers[i].depth += 1 }
+    if s.peers[i].asked.take(piece, begin) is .Some(m) { s.peers[i].learn(s.now - m.at, m.place) }
     match s.pieces.store(piece, begin, data, s.peers[i].id) {
         .Unneeded => {}
         .Kept { shared } => if shared { cancel_copies(mut s, piece, begin) }
@@ -625,7 +633,7 @@ priv fn on_block(mut s: Swarm, i: u64, piece: u64, begin: u64, data: [u8], jobs:
 /// Tells other peers we no longer need a block they were asked for.
 priv fn cancel_copies(mut s: Swarm, piece: u64, begin: u64) {
     for i in 0..s.peers.len() {
-        if s.peers[i].asked.take(piece, begin) {
+        if s.peers[i].asked.take(piece, begin) is .Some(_) {
             let len = std.num.min(bloodorrent.metainfo.BLOCK, s.pieces.size_of(piece) - begin)
             bloodorrent.wire.push_cancel(mut s.peers[i].outbox, bloodorrent.wire.Block { piece, begin, len })
         }
@@ -699,22 +707,44 @@ priv fn on_metadata(mut s: Swarm, i: u64, part: u64, data: [u8], o: Options, lin
 
 // Requests and uploads
 
-/// Keeps `depth` requests with a peer, so that it always has something to send.
+/// Learns from a block that took `took` to come, when it was the last of `place` blocks waited for.
+priv fn Peer.learn(mut p: Peer, took: u64, place: u64) {
+    let t = std.num.max(took, 100_000)
+    p.delay = std.num.min(p.delay, t)
+    // A few blocks that didn't have to wait for others say nothing about how many more would fit.
+    if place < FIRST_DEPTH / 2 && t < p.delay + p.delay / 2 { return }
+    let pace = place * SECOND / t
+    p.pace = if p.pace == 0 { pace } else { (p.pace * 15 + pace) / 16 }
+}
+
+/// How many blocks to have asked the peer for at once.
+priv fn Swarm.depth(s: Swarm, i: u64) -> u64 {
+    let p = s.peers[i]
+    let most = std.num.clamp(p.hello.reqq, 1, MAX_DEPTH)
+    if p.pace == 0 { return std.num.min(FIRST_DEPTH, most) }
+    let queue = if s.rate == 0 { LONGEST_QUEUE } else { std.num.clamp(s.pieces.left * 250 / s.rate * (SECOND / 1000), SHORTEST_QUEUE, LONGEST_QUEUE) }
+    let time = (p.delay * 2 + queue) / 1000
+    std.num.min(std.num.max(p.pace * time / (SECOND / 1000), MIN_DEPTH), most)
+}
+
+/// Keeps enough requests with a peer, so that it always has something to send.
 priv fn ask_for_blocks(mut s: Swarm, i: u64, limit: bloodorrent.limiter.Limiter) {
     if s.peers[i].dead || s.peers[i].chokes_us || !s.peers[i].wanted || s.now < s.peers[i].retry { return }
     if s.pieces.checking.len() * s.info.piece_len > MAX_UNSAVED { return }
-    let depth = std.num.min(s.peers[i].depth, std.num.clamp(s.peers[i].hello.reqq, 1, MAX_DEPTH))
+    let depth = s.depth(i)
+    // Longer than a peer that isn't behind takes.
+    let late = if s.peers[i].pace == 0 { 2 * SECOND } else { s.peers[i].delay * 2 + SECOND / 5 }
     // A few at once, not one for each block that comes.
     if s.peers[i].asked.len() > 0 && s.peers[i].asked.len() + std.num.min(depth / 8, 16) > depth { return }
     while s.peers[i].asked.len() < depth {
         if !limit.take(s.now, bloodorrent.metainfo.BLOCK) { return }
-        let .Some(b) = s.pieces.next(s.peers[i].have, s.peers[i].asked, s.now, mut s.rng) else {
+        let .Some(b) = s.pieces.next(s.peers[i].have, s.peers[i].asked, s.now, late, mut s.rng) else {
             limit.give(bloodorrent.metainfo.BLOCK)
-            s.peers[i].retry = s.now + SECOND / 4
+            s.peers[i].retry = s.now + if s.pieces.untouched == 0 { SECOND / 20 } else { SECOND / 4 }
             return
         }
         if s.peers[i].asked.len() == 0 { s.peers[i].fed = s.now }
-        s.peers[i].asked.push(b)
+        s.peers[i].asked.push(b, s.now)
         bloodorrent.wire.push_request(mut s.peers[i].outbox, b)
     }
 }
@@ -777,14 +807,11 @@ priv fn choose_uploads(mut s: Swarm) {
 priv fn tick(mut s: Swarm, o: Options) {
     let complete = s.known && s.pieces.left == 0
     let working = open_peers(s)
+    let total: u64 = 0
     for i in 0..s.peers.len() {
         let before = s.peers[i].down_rate
         s.peers[i].down_rate = (before * 3 + s.peers[i].down_window) / 4
-        // Once a peer stops getting faster, two seconds' worth of requests is enough.
-        if s.peers[i].down_window <= before + before / 10 && s.peers[i].asked.len() > 0 { s.peers[i].ramping = false }
-        if !s.peers[i].ramping {
-            s.peers[i].depth = std.num.clamp(std.num.max(s.peers[i].down_rate, s.peers[i].down_window) * 2 / bloodorrent.metainfo.BLOCK, FIRST_DEPTH, MAX_DEPTH)
-        }
+        total += s.peers[i].down_window
         s.peers[i].up_rate = (s.peers[i].up_rate * 3 + s.peers[i].up_window) / 4
         s.peers[i].down_window = 0
         s.peers[i].up_window = 0
@@ -801,6 +828,7 @@ priv fn tick(mut s: Swarm, o: Options) {
         if stalled || silent || useless { s.peers[i].dead = true }
         if s.now - s.peers[i].spoke > KEEP_ALIVE { bloodorrent.wire.push_keep_alive(mut s.peers[i].outbox) }
     }
+    s.rate = if s.rate == 0 { total } else { (s.rate + total) / 2 }
     if s.ticks % 10 == 0 { choose_uploads(mut s) }
     s.ticks += 1
 }

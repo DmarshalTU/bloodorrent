@@ -92,6 +92,7 @@ priv fn http_trouble(kind: http.RequestError) -> str {
         .Dns { .. } => "can't find the host"
         .Connect { .. } => "can't connect"
         .InvalidUrl { .. } => "bad address"
+        .Tls { .. } => "no secure connection"
         _ => "the request failed"
     }
 }

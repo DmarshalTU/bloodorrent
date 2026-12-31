@@ -26,13 +26,13 @@ pub bundle Access = {
 
 // Drawing. The colours are the terminal's own 16, so the view follows its theme.
 
-priv fn accent() -> tui.Color { tui.Color.ansi(4) }
-priv fn good() -> tui.Color { tui.Color.ansi(2) }
-priv fn bad() -> tui.Color { tui.Color.ansi(1) }
+priv fn accent() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(4) }
+priv fn good() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(2) }
+priv fn bad() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(1) }
 
 /// Text and backgrounds that the terminal's theme decides.
 priv fn terminal_theme() -> tui.Theme {
-    let (plain, ground) = (tui.InkPen {}, tui.Color.default())
+    let (plain, ground) = (tui.InkPen {}, ui.tokens.PackedColor.default())
     tui.Theme {
         sunken: ground, base: ground, raised: ground, overlay: ground, selected: ground,
         text: plain, title: plain, quiet: plain, faint: plain,
@@ -79,13 +79,13 @@ priv fn draw_row(r: bloodorrent.view.Row, selected: bool, mut v: tui.View<Msg>) 
         v.col(tui.Box { width: .Fill, padding: tui.Insets { right: 1 } }) { mut v =>
             v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
                 v.text_untrusted(r.entry.name, tui.TextOptions { width: .Fill, bold: selected })
-                let colour = if !r.trouble.is_empty() { bad() } else if r.permille() == 1000 { good() } else { tui.Color.default() }
+                let colour = if !r.trouble.is_empty() { bad() } else if r.permille() == 1000 { good() } else { ui.tokens.PackedColor.default() }
                 v.text_untrusted(r.doing(), tui.TextOptions { foreground: colour })
             }
             v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
                 v.progress(tui.ProgressOptions {
                     width: .Fixed(BAR_WIDTH), permille: r.permille().to_u16(),
-                    foreground: if r.permille() == 1000 { good() } else { accent() }, track_color: tui.Color.ansi(8),
+                    foreground: if r.permille() == 1000 { good() } else { accent() }, track_color: ui.tokens.PackedColor.ansi(8),
                 })
                 v.text(r.details(), tui.TextOptions { dim: true, width: .Fill })
             }

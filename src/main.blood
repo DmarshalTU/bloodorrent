@@ -36,7 +36,7 @@ struct Failed { why: str }
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, std.os.ExitCleanup,
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, std.os.ExitCleanup, tls.Unaudited,
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {

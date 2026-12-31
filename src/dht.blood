@@ -23,7 +23,8 @@ struct Search {
     target: [u8; 20]
     nodes: Vec<Node>
     next_query: u16
-    peers: u64
+    /// The peers found in this search.
+    peers: Set<str>
 }
 
 /// Well-known nodes to start from.
@@ -38,8 +39,12 @@ const CLOSEST: u64 = 32
 const MAX_NODES: u64 = 300
 /// How many nodes are told that we have the torrent.
 const ANNOUNCE_TO: u64 = 8
+/// Seconds between searches: fewer after one that found little.
 const PAUSE: u64 = 180
+const PAUSE_FEW: u64 = 30
 const PAUSE_EMPTY: u64 = 15
+/// Fewer different peers than this is little.
+const FEW: u64 = 60
 
 /// Bytes in a saved node: its id, address and port.
 const SAVED: u64 = 26
@@ -50,11 +55,11 @@ pub bundle Access = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.
 /// Searches again and again until the scope is cancelled, sending the peers it finds to `news`.
 /// `port` is where we take connections, or 0 if we don't.
 pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } {
-    let s = Search { us, target: info_hash, nodes: [], next_query: 0, peers: 0 }
+    let s = Search { us, target: info_hash, nodes: [], next_query: 0, peers: Set.new() }
     // Without a cache, the well-known nodes are asked.
     if (try std.sys.Fs.read(cache)).ok() is .Some(d) { take_nodes(mut s, d) }
     loop {
-        s.peers = 0
+        s.peers.clear()
         let trouble = try { search(mut s, port, news, waker)?; "" } catch {
             std.sys.IoError { kind, .. } => kind.message()
             std.tasks.Cancelled {} => return
@@ -62,7 +67,7 @@ pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: st
         let answered: u64 = 0
         for n in s.nodes { if n.state == .Answered { answered += 1 } }
         if trouble.is_empty() && answered == 0 { trouble = "no answer" }
-        if trouble.is_empty() && s.peers == 0 { trouble = "no peers yet" }
+        if trouble.is_empty() && s.peers.is_empty() { trouble = "no peers yet" }
         if !trouble.is_empty() {
             let _ = news.try_send(.Trouble("DHT: $trouble"))
             waker.wake()
@@ -72,7 +77,7 @@ pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: st
         // It only saves time, so failing to write it doesn't matter.
         if answered > 0 { let _ = try std.sys.Fs.write_atomic(cache, saved(s)) }
         for n in mut s.nodes { n.state = .New }
-        let pause = if s.peers == 0 { PAUSE_EMPTY } else { PAUSE }
+        let pause = if s.peers.is_empty() { PAUSE_EMPTY } else if s.peers.len() < FEW { PAUSE_FEW } else { PAUSE }
         let cancelled = try { std.tasks.sleep(std.time.seconds(pause.to_i64()))?; false } catch { std.tasks.Cancelled {} => true }
         if cancelled { return }
     }
@@ -108,7 +113,7 @@ priv fn search(mut s: Search, port: u16, news: std.sync.Channel<bloodorrent.swar
             // Anyone can send us anything; what makes no sense is dropped.
             let peers = on_answer(mut s, from, packet) ?? []
             if !peers.is_empty() {
-                s.peers += peers.len()
+                for p in peers { let _ = s.peers.insert(p.text()) }
                 let _ = news.try_send(.Peers(peers))
                 waker.wake()
             }
@@ -272,7 +277,7 @@ priv fn id_of(first: u8) -> [u8; 20] {
     id
 }
 
-priv fn sample() -> Search { Search { us: id_of(1), target: id_of(0x80), nodes: [], next_query: 0, peers: 0 } }
+priv fn sample() -> Search { Search { us: id_of(1), target: id_of(0x80), nodes: [], next_query: 0, peers: Set.new() } }
 
 test "nodes are kept by distance, once each" {
     let s = sample()
