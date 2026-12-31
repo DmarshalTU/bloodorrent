@@ -24,11 +24,8 @@ pub struct Entry {
 @derive(std.Json, Eq, Show)
 pub struct State { torrents: Vec<Entry>, down: u64, up: u64 }
 
-/// The folder. `$XDG_STATE_HOME` moves it.
-pub fn folder() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_STATE_HOME") is .Some(d) { if d.starts_with("/") { return std.path.join(d, "bloodorrent") } }
-    std.path.join(std.sys.Env.var("HOME") ?? ".", ".local/state/bloodorrent")
-}
+/// The folder. `$XDG_STATE_HOME` moves it, or `%LOCALAPPDATA%` on Windows.
+pub fn folder() -> str needs { std.sys.Env } { std.path.join(std.sys.state_dir() ?? ".", "bloodorrent") }
 
 /// The start of the paths of a torrent's own files.
 pub fn prefix(folder: str, info_hash: [u8]) -> str { std.path.join(folder, bloodorrent.metainfo.hex(info_hash)) }

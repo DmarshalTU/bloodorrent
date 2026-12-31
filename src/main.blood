@@ -41,7 +41,7 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {
         try {
-            let args = cli.parse_versioned<Args>("bloodorrent", "0.2.0", std.os.args())?
+            let args = cli.parse_versioned<Args>("bloodorrent", "0.3.0", std.os.args())?
             start(args)?
         } catch {
             Failed { why } => { std.sys.Stdio.eprintln("bloodorrent: $why"); 1 }

@@ -2,25 +2,125 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "try/**"]
+    tags: ["v*"]
   pull_request:
 
 permissions:
   contents: read
 
+env:
+  BLOOD: 0.0.28
+
 jobs:
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          # Also builds for Intel Macs, which Blood itself doesn't run on.
+          - { name: macos-arm64, os: macos-15, target: macos-arm64, also: macos-x64 }
+          - { name: windows-x64, os: windows-2025, target: windows-x64, exe: .exe }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
       - name: Install Blood
+        if: runner.os != 'Windows'
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
-          sh install.sh --version 0.0.28
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh"
+          sh install.sh --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        run: |
+          curl.exe -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD/tools/install/install.ps1"
+          ./install.ps1 -Version $env:BLOOD
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy musl-dev
       - run: blood pkg fetch
       - run: blood check
-      - run: blood test
-      - run: blood build -o bloodorrent
-      - run: ./bloodorrent --version
+      - name: blood test
+        shell: bash
+        run: |
+          blood test 2>&1 | tee test.txt && exit "${PIPESTATUS[0]}" || code=$?
+          echo "::error::$(grep -v '^ok' test.txt | tail -40 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          exit "$code"
+      - name: blood build
+        shell: bash
+        run: |
+          blood build --release --target ${{ matrix.target }} -o bloodorrent${{ matrix.exe }} 2>&1 | tee build.txt && exit "${PIPESTATUS[0]}" || code=$?
+          echo "::error::$(tail -20 build.txt | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          exit "$code"
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
+      - run: pip install pywinpty
+        if: runner.os == 'Windows'
+      - run: python bench/try.py bloodorrent${{ matrix.exe }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: bloodorrent${{ matrix.exe }}
+          if-no-files-found: error
+      - run: blood build --release --target ${{ matrix.also }} -o bloodorrent
+        if: matrix.also
+      - uses: actions/upload-artifact@v4
+        if: matrix.also
+        with:
+          name: ${{ matrix.also }}
+          path: bloodorrent
+          if-no-files-found: error
+
+  macos-x64:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
+      - uses: actions/download-artifact@v5
+        with: { name: macos-x64 }
+      - run: chmod +x bloodorrent && python bench/try.py bloodorrent
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, macos-x64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      # The checkout above drops the text of the tag, which has the release notes.
+      - run: git fetch --tags --force
+      - uses: actions/download-artifact@v5
+        with: { path: built }
+      - name: Pack
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -q "version: \"$version\"" package.blood
+          sudo apt-get update -q && sudo apt-get install -qy musl-dev
+          mkdir -p licenses dist
+          for f in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            curl -fsSL -o "licenses/blood-$f" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/$f"
+          done
+          cp /usr/share/doc/musl-dev/copyright licenses/musl.txt
+          for name in $(ls built); do
+            folder=bloodorrent-$version-$name
+            mkdir "$folder"
+            cp -r built/"$name"/* LICENSE README.md licenses "$folder"
+            case $name in
+              windows-*) zip -qr "dist/$folder.zip" "$folder" ;;
+              *) chmod +x "$folder/bloodorrent" && tar czf "dist/$folder.tar.gz" "$folder" ;;
+            esac
+          done
+          cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "bloodorrent ${GITHUB_REF_NAME#v}" --notes-from-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

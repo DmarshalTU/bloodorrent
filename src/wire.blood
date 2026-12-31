@@ -144,7 +144,7 @@ priv fn push_extended(mut out: std.bytes.Bytes, id: u8, head: str, tail: [u8]) {
 /// Says which extension messages we take, and how long the info dictionary is if we have it.
 pub fn push_hello(mut out: std.bytes.Bytes, metadata_len: u64, port: u16) {
     let size = if metadata_len > 0 { "13:metadata_sizei${metadata_len}e" } else { "" }
-    push_extended(mut out, 0, "d1:md11:ut_metadatai${OUR_METADATA}e6:ut_pexi${OUR_PEX}ee${size}1:pi${port}e4:reqqi${OUR_QUEUE}e1:v17:Bloodorrent 0.2.0e", b"")
+    push_extended(mut out, 0, "d1:md11:ut_metadatai${OUR_METADATA}e6:ut_pexi${OUR_PEX}ee${size}1:pi${port}e4:reqqi${OUR_QUEUE}e1:v17:Bloodorrent 0.3.0e", b"")
 }
 
 /// What a peer said in its extension handshake.

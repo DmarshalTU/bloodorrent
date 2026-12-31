@@ -23,7 +23,23 @@
 
 ## Install
 
-You need Linux on x86-64, Clang 16 or newer, and [Blood](https://github.com/anomalyco/blood#get-started):
+Download the file for your system from the [latest release](https://github.com/DmarshalTU/bloodorrent/releases/latest) and unpack it. It's one program that needs nothing else.
+
+| System | File ends in |
+|---|---|
+| Linux, any distribution | `linux-x64.tar.gz` or `linux-arm64.tar.gz` |
+| macOS 15 or newer | `macos-arm64.tar.gz` (Apple silicon) or `macos-x64.tar.gz` (Intel) |
+| Windows 10 or 11 | `windows-x64.zip` |
+
+The x64 files need a processor with AVX2, which most have had since about 2013. The programs aren't signed, so macOS and Windows may block one that you downloaded with a browser:
+
+- **macOS:** run `xattr -d com.apple.quarantine bloodorrent` once.
+- **Windows:** choose *More info*, then *Run anyway*.
+
+<details>
+<summary><b>Build it yourself</b></summary>
+
+On Linux or macOS, with Clang 16 or newer and [Blood](https://github.com/anomalyco/blood#get-started):
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
@@ -33,6 +49,8 @@ git clone https://github.com/DmarshalTU/bloodorrent && cd bloodorrent
 blood pkg fetch
 mkdir -p ~/.local/bin && blood build -o ~/.local/bin/bloodorrent
 ```
+
+</details>
 
 ## Use
 
@@ -91,7 +109,7 @@ blood build -o bloodorrent && uv run bench/bench.py
 flowchart LR
     T[Trackers] --> S
     D[DHT] --> S
-    P[Peers] <--> S[Swarm<br>one thread, epoll]
+    P[Peers] <--> S[Swarm<br>one thread]
     S -- full pieces --> W[Workers<br>SHA-1, disk]
     W -- verdicts --> S
     S -- progress --> V[View]
