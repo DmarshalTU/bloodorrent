@@ -42,6 +42,11 @@ pub fn Limiter.take(l: Limiter, now: u64, want: u64) -> bool {
     true
 }
 
+/// Counts bytes that come on top of what was taken.
+pub fn Limiter.charge(l: Limiter, bytes: u64) {
+    if l.is_on() { let _ = l.budget.fetch_sub(bytes.to_i64(), .Relaxed) }
+}
+
 /// Returns bytes that were taken but not used.
 pub fn Limiter.give(l: Limiter, bytes: u64) {
     if l.is_on() { let _ = l.budget.fetch_add(bytes.to_i64(), .Relaxed) }

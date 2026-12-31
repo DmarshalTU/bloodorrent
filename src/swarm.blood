@@ -11,6 +11,18 @@ pub struct Options {
     in_order: bool
     /// The files to download. None means all.
     only: Vec<bloodorrent.metainfo.Range>
+    /// The files to download first.
+    high: Vec<bloodorrent.metainfo.Range> = []
+    /// Check all files, even those that haven't changed since they were last right.
+    recheck: bool = false
+    /// Stop seeding once this many times the size has been sent, or after this many seconds. 0 is never.
+    ratio: f64 = 0.0
+    seed_time: u64 = 0
+    /// What earlier runs sent, and how many seconds they seeded.
+    uploaded: u64 = 0
+    seeded: u64 = 0
+    utp: bool = true
+    encryption: bloodorrent.settings.Encryption = .Allow
 }
 
 /// What a swarm tells whoever shows it.
@@ -19,10 +31,16 @@ pub enum Event {
     Checking(u64)
     /// The torrent's contents are known.
     Contents(bloodorrent.metainfo.Info)
-    /// Sent every second. `note` says what it's waiting for, if anything.
-    Progress { status: bloodorrent.status.Status, note: str }
-    /// The last event. `trouble` says what went wrong, if anything.
-    Ended { finished: bool, trouble: str, downloaded: u64, uploaded: u64 }
+    /// Percent of the files moved to another folder, and then where they are.
+    Moving(u64)
+    Moved(str)
+    /// They couldn't be moved, and why. They're where they were.
+    Stuck(str)
+    /// Sent every second. `note` says what it's waiting for, if anything. `files_left` is what's
+    /// missing in each file, or empty if that hasn't changed.
+    Progress { status: bloodorrent.status.Status, note: str, peers: Vec<bloodorrent.api.Peer>, sources: Vec<bloodorrent.api.Source>, files_left: Vec<u64> }
+    /// The last event. `trouble` says what went wrong, if anything. `seeded` is in seconds.
+    Ended { finished: bool, trouble: str, downloaded: u64, uploaded: u64, seeded: u64 }
 }
 
 /// An event, and which torrent it's about.
@@ -35,24 +53,77 @@ pub struct Totals {
     left: std.sync.Atomic<u64>
 }
 
-/// What a tracker task has to say.
+/// What the tasks that look for peers have to say.
 pub enum News {
     Peers(Vec<std.sys.SocketAddr>)
-    /// The tracker didn't help, and why.
-    Trouble(str)
+    /// A peer that may be waiting for us to call, even if we don't need anything ourselves.
+    Waiting(std.sys.SocketAddr)
+    /// How a source of peers is doing, such as a tracker. `bad` if it's no help.
+    State { name: str, state: str, bad: bool }
 }
 
 @derive(Copy, Eq)
 enum Stage { Connecting, Greeting, Open }
 
+/// A way to connect to a peer.
+@derive(Copy, Eq, Show)
+enum How { Plain, Encrypted, Udp, UdpEncrypted }
+
+priv fn How.over_udp(h: How) -> bool { h == .Udp || h == .UdpEncrypted }
+
+/// An address to call.
+@derive(Copy)
+struct Target {
+    addr: std.sys.SocketAddr
+    how: How
+    /// The peer that told us of it, which can help us to reach it. 0 if none did.
+    told_by: u64
+}
+
+/// A web server that has the files.
+struct WebSeed {
+    url: str
+    /// It's one of those in use.
+    on: bool
+    /// Requests it hasn't answered.
+    busy: u64
+    fails: u64
+    /// Don't ask it for anything before this.
+    retry: u64
+    off: bool
+    state: str
+    window: u64
+    rate: u64
+}
+
+/// Pieces a web seed was asked for.
+@derive(Copy)
+struct Claim { seed: u64, first: u64, count: u64, since: u64 }
+
 struct Peer {
     /// Names the peer in poll events; never reused.
     id: u64
+    /// Unused with uTP, where all peers share the swarm's own sockets.
     fd: i32
     addr: std.sys.SocketAddr
     stage: Stage
     /// We called them, so `addr` can be called again.
     dialed: bool
+    how: How
+    told_by: u64
+    utp: Option<bloodorrent.utp.Conn>
+    /// Datagrams of a uTP connection, from `posted` on not sent yet as the socket was full.
+    post: bloodorrent.utp.Datagrams
+    posted: u64
+    /// The encrypted greeting, while it goes on, and then what (de)crypts everything else.
+    secret: Option<bloodorrent.mse.Handshake>
+    incoming: Option<bloodorrent.mse.Cipher>
+    outgoing: Option<bloodorrent.mse.Cipher>
+    /// How much of `outbox` is already encrypted.
+    sealed: u64
+    encrypted: bool
+    /// The first bytes of an incoming connection say whether it's encrypted.
+    recognised: bool
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     /// How much of `outbox` is already sent.
@@ -61,8 +132,15 @@ struct Peer {
     /// Set when the connection has to go; `sweep` closes it.
     dead: bool
     extended: bool
+    /// It knows the fast extension: refusals are said, not guessed.
+    fast: bool
     hello: bloodorrent.wire.Hello
     have: Vec<u8>
+    /// It said that it has everything, before we knew how much that is.
+    has_all: bool
+    said_have: bool
+    /// Calls to others that it asked us for lately.
+    favours: u64
     /// `have` is counted in `Pieces.peers_with`.
     counted: bool
     chokes_us: bool
@@ -91,6 +169,10 @@ struct Peer {
     fed: u64
     /// Don't look for blocks to ask for before this.
     retry: u64
+    /// When to tell it about others.
+    pex_at: u64
+    /// Addresses we told it about.
+    told: Vec<std.sys.SocketAddr>
 }
 
 pub struct Swarm {
@@ -100,13 +182,22 @@ pub struct Swarm {
     /// False until a magnet link's info arrives; `info`, `store` and `pieces` are empty until then.
     known: bool
     info: bloodorrent.metainfo.Info
+    /// The contents of a v2 torrent whose piece hashes peers still have to send.
+    draft: Option<bloodorrent.metainfo.Info>
+    /// v2 rules apply.
+    v2: bool
+    /// Answers other peers' requests for a v2 torrent's hashes.
+    trees: Option<bloodorrent.merkle.Trees>
     store: bloodorrent.storage.Store
     pieces: bloodorrent.pieces.Pieces
     /// Bytes in all the wanted pieces.
     wanted: u64
     peers: Vec<Peer>
-    /// Addresses to call.
-    queue: Vec<std.sys.SocketAddr>
+    /// Addresses to call, and those to try once more in another way when there are no new ones.
+    queue: Vec<Target>
+    later: Vec<Target>
+    /// Addresses to call even when we have everything.
+    urgent: Vec<Target>
     /// Addresses in `queue` or connected.
     busy: Set<str>
     failures: Map<str, u64>
@@ -118,8 +209,21 @@ pub struct Swarm {
     ticks: u64
     /// The peer unchoked regardless of its speed.
     lucky: u64
-    /// Why the last tracker that failed did, for when we have no peers.
+    /// How the sources of peers are doing, and what the last bad one said.
+    sources: Vec<bloodorrent.api.Source>
     trouble: str
+    web: Vec<WebSeed>
+    claims: Vec<Claim>
+    /// UDP sockets for uTP over IPv4 and IPv6, or -1.
+    udp: i32
+    udp6: i32
+    /// The UDP socket was full.
+    crowded: bool
+    datagram: std.bytes.Bytes
+    /// Seconds spent seeding in this run.
+    seeded: u64
+    /// The files' progress has changed since it was last reported.
+    fresh: bool
     /// Bytes of requests that came to nothing, to return to the speed limit.
     unused: u64
     /// Bytes that came in the last second, on average.
@@ -128,7 +232,12 @@ pub struct Swarm {
 
 const LISTENER: u64 = 0
 pub const WAKE: u64 = 1
-const FIRST_PEER: u64 = 2
+const LISTENER6: u64 = 2
+const UDP: u64 = 3
+const UDP6: u64 = 4
+const FIRST_PEER: u64 = 5
+/// The numbers from here on stand for web seeds where peers are named.
+const FIRST_WEB: u64 = 1 << 63
 const SECOND: u64 = 1_000_000_000
 const DIAL_TIMEOUT: u64 = 6 * SECOND
 const SILENCE_TIMEOUT: u64 = 150 * SECOND
@@ -138,7 +247,13 @@ const KEEP_ALIVE: u64 = 90 * SECOND
 /// peer, so all that haven't greeted us yet are counted apart from the working ones.
 const MAX_DIALING: u64 = 150
 const MAX_QUEUE: u64 = 2000
+/// Most callers to wait for at once until they say who they are.
+const MAX_KNOCKING: u64 = 60
+/// Most addresses that one peer can have us call in a short time.
+const MAX_FAVOURS: u64 = 20
 const MAX_FAILURES: u64 = 3
+const MAX_FAILED: u64 = 10_000
+const FORGIVE_EVERY: u64 = 1800
 const UPLOAD_SLOTS: u64 = 8
 const MAX_WANTS: u64 = bloodorrent.wire.OUR_QUEUE
 const FIRST_DEPTH: u64 = 32
@@ -155,60 +270,142 @@ const MAX_TURN: u64 = 4_194_304
 const MAX_BLOCK: u64 = 131_072
 const OUTBOX_TARGET: u64 = 524_288
 const READ_SIZE: u64 = 262_144
+const MAX_OUTBOX: u64 = 2_097_152
 const MAX_METADATA: u64 = 8_388_608
 /// How much is checked between updates of the progress line.
 const CHECK_BATCH: u64 = 268_435_456
 const MAX_PIECES: u64 = 8_000_000
+/// Datagrams to take in before the rest gets a turn.
+const MAX_DATAGRAMS: u64 = 512
+/// How often a uTP connection can fill its share of datagrams before the others get a turn.
+const MAX_FLUSHES: u64 = 16
+/// Seconds between messages that tell peers about others, and how many a message has.
+const PEX_FIRST: u64 = 10 * SECOND
+const PEX_EVERY: u64 = 61 * SECOND
+const PEX_SIZE: u64 = 50
+/// Near the end, pieces that a web seed hasn't sent after this long are asked for elsewhere.
+const WEB_LATE: u64 = 4 * SECOND
+const MAX_WEB_FAILS: u64 = 5
+/// Seconds before web seeds are used. Their first burst can hold up the calls to the first peers so
+/// long that those time out.
+const HEAD_START: u64 = 3
+const WEB_REST: u64 = 300 * SECOND
+/// Every so many seconds, web seeds that send fewer bytes a second than this are replaced.
+const SLOW_AFTER: u64 = 20
+const SLOW_WEB: u64 = 100_000
+/// Requests for piece hashes each second. Each is for up to 512.
+const HASHES_AT_ONCE: u64 = 16
 
-pub bundle Access = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+pub bundle Access = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, bloodorrent.sys.Access }
 
-pub fn new(info_hash: [u8; 20], peer_id: [u8; 20], port: u16, seed: u64) -> Swarm {
+pub fn new(info_hash: [u8; 20], v2: bool, peer_id: [u8; 20], port: u16, seed: u64) -> Swarm {
     Swarm {
-        info_hash, peer_id, port, known: false,
+        info_hash, peer_id, port, known: false, draft: .None, v2, trees: .None,
         info: bloodorrent.metainfo.Info { name: "", piece_len: 1, hashes: [], files: [], total: 0, private: false, raw: [] },
         store: bloodorrent.storage.Store { fds: [] },
         pieces: bloodorrent.pieces.new(1, 0), wanted: 0,
-        peers: [], queue: [], busy: Set.new(), failures: Map.new(),
-        rng: std.rand.seeded(seed), next_id: FIRST_PEER, now: 0, downloaded: 0, uploaded: 0, ticks: 0, lucky: 0, trouble: "", unused: 0, rate: 0,
+        peers: [], queue: [], later: [], urgent: [], busy: Set.new(), failures: Map.new(),
+        rng: std.rand.seeded(seed), next_id: FIRST_PEER, now: 0, downloaded: 0, uploaded: 0, ticks: 0, lucky: 0, unused: 0, rate: 0,
+        sources: [], trouble: "", web: [], claims: [], udp: -1, udp6: -1, crowded: false, datagram: std.bytes.Bytes.new(),
+        seeded: 0, fresh: true,
     }
 }
 
+pub fn Swarm.add_web(mut s: Swarm, urls: Vec<str>) {
+    for url in urls { s.web.push(WebSeed { url: url.clone(), on: false, busy: 0, fails: 0, retry: 0, off: false, state: "waiting", window: 0, rate: 0 }) }
+}
+
+/// Takes in what the torrent contains, and begins if that's all. False if it was stopped.
+pub fn know(mut s: Swarm, move info: bloodorrent.metainfo.Info, o: Options, links: Links) -> bool needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    if info.missing.is_empty() { return begin(mut s, info, o, links)? }
+    s.draft = .Some(info)
+    true
+}
+
+/// Asks peers for the piece hashes of a v2 torrent that aren't known yet.
+priv fn ask_for_hashes(mut s: Swarm) {
+    let .Some(info) = std.mem.take(mut s.draft) else { return }
+    let open: Vec<u64> = []
+    for i in 0..s.peers.len() { if s.peers[i].stage == .Open { open.push(i) } }
+    if !open.is_empty() {
+        let asks = info.asks(HASHES_AT_ONCE)
+        // Another peer gets each request the next time, in case one doesn't answer.
+        for k in 0..asks.len() { bloodorrent.wire.push_hash_request(mut s.peers[open[(s.ticks + k) % open.len()]].outbox, asks[k]) }
+    }
+    s.draft = .Some(info)
+}
+
+priv fn on_hashes(mut s: Swarm, i: u64, range: bloodorrent.wire.HashRange, hashes: [u8], o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    let .Some(info) = std.mem.take(mut s.draft) else { return }
+    if !info.take_hashes(range, hashes) { s.peers[i].bad_pieces += 1 }
+    let _ = know(mut s, info, o, links)?
+}
+
+priv fn on_hash_request(mut s: Swarm, i: u64, range: bloodorrent.wire.HashRange) {
+    if !s.known { bloodorrent.wire.push_hash_reject(mut s.peers[i].outbox, range); return }
+    let trees = std.mem.take(mut s.trees) ?? bloodorrent.merkle.Trees.new(s.info)
+    trees.reply(s.info, range, mut s.peers[i].outbox)
+    s.trees = .Some(trees)
+}
+
 /// Opens the files and finds out which pieces are already on disk. False if it was stopped.
-pub fn begin(mut s: Swarm, move info: bloodorrent.metainfo.Info, o: Options, links: Links) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+pub fn begin(mut s: Swarm, move info: bloodorrent.metainfo.Info, o: Options, links: Links) -> bool needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
     let wanted = info.choose(o.only)?
     let needed = info.pieces_for(wanted)
+    let high = info.pieces_for(if o.high.is_empty() { Vec.filled(info.files.len(), false) } else { info.choose(o.high)? })
     if !needed.contains(true) { fail bloodorrent.metainfo.Invalid { why: "there's nothing to download in the chosen files" } }
     links.tell(.Contents(info.clone()))
-    // A magnet link's info is kept, so that going on later doesn't depend on finding a peer.
-    bloodorrent.storage.keep_info("${o.saved}.info", info)?
-    let resuming = false
-    for f in info.files { if f.len > 0 && std.sys.Fs.exists(std.path.join(o.dir, f.path))? { resuming = true } }
+    bloodorrent.saved.keep(o.saved, info)?
+    let existed: Vec<bool> = []
+    for i in 0..info.files.len() { existed.push(bloodorrent.storage.is_there(o.dir, o.saved, info, i)) }
+    // Files of ours have their full length from the start, so one with another length isn't ours,
+    // unless something happened to it after an earlier run.
+    let mark = "${o.saved}.dir"
+    if !o.recheck && (std.sys.Fs.read_text(mark) ?? "") != o.dir {
+        if bloodorrent.storage.stranger(o.dir, info, wanted) is .Some(path) { fail bloodorrent.metainfo.Invalid { why: "$path already exists, and isn't this torrent's: it has another size" } }
+    }
+    std.sys.Fs.write_atomic(mark, o.dir)?
     s.store = bloodorrent.storage.open(o.dir, o.saved, info, wanted)?
-    s.pieces = bloodorrent.pieces.new(info.piece_len, info.total)
+    s.pieces = bloodorrent.pieces.of(info)
     s.pieces.in_order = o.in_order
-    for p in 0..needed.len() { if !needed[p] { s.pieces.skip(p) } }
+    for p in 0..needed.len() { if !needed[p] { s.pieces.skip(p) } else if high[p] { s.pieces.prefer(p) } }
     s.wanted = s.pieces.wanted()
     s.info = info
     s.known = true
-    if resuming {
-        let count = s.pieces.count()
-        let batch = std.num.max(CHECK_BATCH / s.info.piece_len, 16)
-        let first: u64 = 0
-        while first < count {
-            if links.is_stopped() { return false }
-            links.tell(.Checking(first * 100 / count))
-            let n = std.num.min(batch, count - first)
-            let found = std.tasks.for_n_bounded(n, std.tasks.Tasks.width()) { i => bloodorrent.storage.check_piece(s.store, s.info, first + i) }
-            for i in 0..n {
-                match found[i] {
-                    .Right => s.pieces.mark_done(first + i)
-                    .Wrong => {}
-                    .Trouble(e) => fail e.clone()
-                }
-            }
-            first += n
+    let memory = "${o.saved}.have"
+    if o.recheck { let _ = try std.sys.Fs.remove(memory) }
+    let known = bloodorrent.files.recall(memory, s.info, o.dir, existed, s.pieces.count())
+    let unsure: Vec<u64> = []
+    for p in 0..known.len() {
+        match known[p] {
+            .Right => s.pieces.mark_done(p)
+            .Unsure => unsure.push(p)
+            .Missing => {}
         }
     }
+    let batch = std.num.max(CHECK_BATCH / s.info.piece_len, 16)
+    let first: u64 = 0
+    while first < unsure.len() {
+        if links.is_stopped() { return false }
+        links.tell(.Checking(first * 100 / unsure.len()))
+        let n = std.num.min(batch, unsure.len() - first)
+        let found = std.tasks.for_n_bounded(n, std.tasks.Tasks.width()) { i => bloodorrent.storage.check_piece(s.store, s.info, unsure[first + i]) }
+        for i in 0..n {
+            match found[i] {
+                .Right => s.pieces.mark_done(unsure[first + i])
+                .Wrong => {}
+                .Trouble(e) => fail e.clone()
+            }
+        }
+        first += n
+    }
+    if bloodorrent.sys.free_space(o.dir) is .Some(free) {
+        if s.pieces.left > free {
+            fail bloodorrent.metainfo.Invalid { why: "not enough space in ${o.dir}: ${bloodorrent.status.bytes(s.pieces.left)} to go, ${bloodorrent.status.bytes(free)} free" }
+        }
+    }
+    // From now on it's out of date, until the files are closed.
+    let _ = try std.sys.Fs.remove(memory)
     let partial = "${o.saved}.partial"
     if std.sys.Fs.exists(partial)? {
         s.pieces.load_partial(std.sys.Fs.read(partial)?)
@@ -218,19 +415,23 @@ pub fn begin(mut s: Swarm, move info: bloodorrent.metainfo.Info, o: Options, lin
     true
 }
 
-/// Keeps the unfinished pieces for next time.
-pub fn save(s: Swarm, o: Options) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Closes the files, and keeps what's needed to go on later without checking them all.
+pub fn finish(mut s: Swarm, o: Options) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bloodorrent.storage.close_all(mut s.store)
+    if !s.known { return }
     let data = s.pieces.save_partial()
     if !data.is_empty() { std.sys.Fs.write_atomic("${o.saved}.partial", data)? }
+    bloodorrent.files.remember("${o.saved}.have", s.info, o.dir, s.pieces.have)?
 }
 
 pub fn status(s: Swarm) -> bloodorrent.status.Status {
-    let st = bloodorrent.status.Status { total: if s.known { s.wanted } else { 0 }, left: s.pieces.left, down_rate: 0, up_rate: 0, uploaded: s.uploaded, peers: 0 }
+    let st = bloodorrent.status.Status { total: if s.known { s.wanted } else { 0 }, left: s.pieces.left, downloaded: s.downloaded, uploaded: s.uploaded }
     for p in s.peers {
         st.down_rate += p.down_rate
         st.up_rate += p.up_rate
         if p.stage == .Open { st.peers += 1 }
     }
+    for w in s.web { st.down_rate += w.rate }
     st
 }
 
@@ -240,6 +441,9 @@ pub struct Links {
     news: view std.sync.Channel<News>
     jobs: view std.sync.Channel<bloodorrent.storage.Job>
     results: view std.sync.Channel<bloodorrent.storage.Checked>
+    /// What to get from web seeds, and what comes back.
+    fetches: view std.sync.Channel<bloodorrent.web.Fetch>
+    fetched: view std.sync.Channel<bloodorrent.web.Fetched>
     reports: view std.sync.Channel<Report>
     totals: view Totals
     /// The swarm stops once this reaches `run`, which grows each time a torrent is started, so
@@ -262,11 +466,20 @@ priv fn Totals.set(t: Totals, s: Swarm) {
     if s.known { t.left.store(s.pieces.missing, .Relaxed) }
 }
 
+/// The sockets others can reach us on: TCP and UDP, over IPv4 and IPv6. -1 where there's none.
+@derive(Copy)
+pub struct Doors { tcp: i32, tcp6: i32, udp: i32, udp6: i32 }
+
 /// Runs until the download is finished (true) or it's stopped (false). When seeding, it has to
-/// be stopped.
-pub fn run(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, links: Links, o: Options) -> bool needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+/// be stopped or to reach its goal.
+pub fn run(mut s: Swarm, mut poll: std.sys.Poller, doors: Doors, links: Links, o: Options) -> bool needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
     defer hang_up_all(mut s)
-    if listener >= 0 { std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, .of(.Readable))? }
+    s.udp = doors.udp
+    s.udp6 = doors.udp6
+    let open: [(i32, u64); 4] = [(doors.tcp, LISTENER), (doors.tcp6, LISTENER6), (doors.udp, UDP), (doors.udp6, UDP6)]
+    for (fd, token) in open {
+        if fd >= 0 { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, .of(.Readable))? }
+    }
     let ready: Vec<std.sys.PollEvent> = []
     let next_tick: u64 = 0
     // There may already be someone to call, so the first round doesn't wait.
@@ -276,50 +489,110 @@ pub fn run(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, links: Links, 
         if s.now >= next_tick {
             next_tick = s.now + SECOND
             tick(mut s, o)
-            publish(s, links)
+            publish(mut s, links)
         }
         // With a speed limit, the budget has to be looked at more often, and near the end, whether blocks are late.
         let ending = s.known && s.pieces.untouched == 0 && s.pieces.left > 0
         let pause = if more { 0 } else if links.down.is_on() || links.up.is_on() { SECOND / 40 } else if ending { SECOND / 20 } else { SECOND / 4 }
+        for p in s.peers {
+            if p.utp is .Some(c) { pause = std.num.min(pause, c.next_wake().saturating_sub(s.now)) }
+        }
+        if s.crowded { pause = std.num.min(pause, SECOND / 1000) }
+        s.crowded = false
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(pause))?
         s.now = std.sys.Clock.now()
         for ev in ready {
-            if ev.token.raw == LISTENER {
-                accept_all(mut s, mut poll, listener, o)
-            } else if ev.token.raw >= FIRST_PEER {
-                if find_peer(s, ev.token.raw) is .Some(i) { on_event(mut s, mut poll, i, ev, o, links)? }
+            let token = ev.token.raw
+            if token == LISTENER || token == LISTENER6 {
+                accept_all(mut s, mut poll, if token == LISTENER { doors.tcp } else { doors.tcp6 }, o)
+            } else if token == UDP || token == UDP6 {
+                take_datagrams(mut s, if token == UDP { doors.udp } else { doors.udp6 }, o, links)?
+            } else if token >= FIRST_PEER {
+                if find_peer(s, token) is .Some(i) { on_event(mut s, i, ev, o, links)? }
             }
         }
         while links.news.try_recv() is .Ok(item) {
             match item {
-                .Peers(addrs) => { for a in addrs { enqueue(mut s, a) } }
-                .Trouble(why) => s.trouble = why.clone()
+                .Peers(addrs) => { for a in addrs { enqueue(mut s, a, 0, o) } }
+                .Waiting(addr) => call_soon(mut s, addr, if o.encryption == .Require { .Encrypted } else { .Plain })
+                .State { name, state, bad } => {
+                    if bad { s.trouble = "$name: $state" }
+                    s.note(name, state)
+                }
             }
         }
         while links.results.try_recv() is .Ok(done) { settle(mut s, done)? }
+        while links.fetched.try_recv() is .Ok(f) { on_fetched(mut s, f, links.jobs) }
         dial(mut s, mut poll, o)
         more = false
         for i in 0..s.peers.len() {
             ask_for_blocks(mut s, i, links.down)
             if serve(mut s, mut poll, i, links.up)? { more = true }
         }
-        sweep(mut s, mut poll)
+        ask_web(mut s, links)
+        sweep(mut s, mut poll, o)
         if s.unused > 0 {
             links.down.give(s.unused)
             s.unused = 0
         }
-        let finished = s.known && s.pieces.left == 0 && !o.seed
+        let finished = s.known && s.pieces.left == 0 && (!o.seed || s.has_seeded_enough(o))
         if finished || links.is_stopped() {
-            publish(s, links)
+            publish(mut s, links)
             return finished
         }
     }
 }
 
-priv fn publish(s: Swarm, links: Links) {
+priv fn Swarm.has_seeded_enough(s: Swarm, o: Options) -> bool {
+    (o.ratio > 0.0 && (o.uploaded + s.uploaded).to_f64() >= o.ratio * s.wanted.to_f64()) || (o.seed_time > 0 && o.seeded + s.seeded >= o.seed_time)
+}
+
+/// Notes how a source of peers is doing.
+pub fn Swarm.note(mut s: Swarm, name: str, state: str) {
+    for k in 0..s.sources.len() {
+        if s.sources[k].name == name { s.sources[k].state = state.clone(); return }
+    }
+    s.sources.push(bloodorrent.api.Source { name: name.clone(), state: state.clone() })
+}
+
+pub fn publish(mut s: Swarm, links: Links) {
     links.totals.set(s)
     let st = status(s)
-    links.tell(.Progress { status: st, note: if st.peers == 0 { s.trouble.clone() } else { "" } })
+    let peers: Vec<bloodorrent.api.Peer> = []
+    for p in s.peers { if p.stage == .Open { peers.push(describe(p, s.pieces.count())) } }
+    let sources = s.sources.clone()
+    for w in s.web { if w.on && w.state != "too slow" { sources.push(bloodorrent.api.Source { name: w.url.clone(), state: if w.off { "off: ${w.state}" } else if w.rate > 0 { "${bloodorrent.status.bytes(w.rate)}/s" } else { w.state.clone() } }) } }
+    let files_left: Vec<u64> = if s.known && s.fresh { left_in_files(s) } else { [] }
+    s.fresh = false
+    links.tell(.Progress { status: st, note: if st.peers == 0 { s.trouble.clone() } else { "" }, peers, sources, files_left })
+}
+
+priv fn describe(p: Peer, pieces: u64) -> bloodorrent.api.Peer {
+    let has: u64 = 0
+    for b in p.have { has += std.u8.popcount(b).to_u64() }
+    bloodorrent.api.Peer {
+        addr: p.addr.text(), client: p.hello.client.clone(), over: if p.how.over_udp() { "uTP" } else { "TCP" }, encrypted: p.encrypted,
+        has: if pieces == 0 { 0 } else { std.num.min(has * 1000 / pieces, 1000) }, down_rate: p.down_rate, up_rate: p.up_rate,
+    }
+}
+
+/// What's missing in each file. Pieces that are only partly there count as missing.
+priv fn left_in_files(s: Swarm) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(s.info.files.len())
+    for f in s.info.files {
+        if f.pad { continue }
+        let left: u64 = 0
+        if s.pieces.missing > 0 && f.len > 0 {
+            let end = f.start + f.len
+            for p in f.start / s.info.piece_len..=(end - 1) / s.info.piece_len {
+                if s.pieces.is_done(p) { continue }
+                let at = p * s.info.piece_len
+                left += std.num.min(at + s.info.piece_len, end) - std.num.max(at, f.start)
+            }
+        }
+        out.push(left)
+    }
+    out
 }
 
 priv fn find_peer(s: Swarm, id: u64) -> Option<u64> {
@@ -330,12 +603,32 @@ priv fn find_peer(s: Swarm, id: u64) -> Option<u64> {
 // Connections
 
 /// Remembers an address to call, unless it's known to be busy or broken.
-pub fn enqueue(mut s: Swarm, addr: std.sys.SocketAddr) {
+pub fn enqueue(mut s: Swarm, addr: std.sys.SocketAddr, told_by: u64, o: Options) {
     let key = addr.text()
     if addr.port() == 0 || s.queue.len() >= MAX_QUEUE || s.busy.contains(key) { return }
     if (s.failures.get_cloned(key) ?? 0) >= MAX_FAILURES { return }
-    s.queue.push(addr)
+    s.queue.push(Target { addr, how: if o.encryption == .Require { .Encrypted } else { .Plain }, told_by })
     let _ = s.busy.insert(key)
+}
+
+/// Remembers an address that has to be called whatever we have, unless it's being called.
+priv fn call_soon(mut s: Swarm, addr: std.sys.SocketAddr, how: How) {
+    let key = addr.text()
+    if addr.port() == 0 || s.busy.contains(key) || s.urgent.len() >= MAX_DIALING { return }
+    s.urgent.push(Target { addr, how, told_by: 0 })
+    let _ = s.busy.insert(key)
+}
+
+/// What to try after `how` didn't work: encryption if there was a connection but the peer didn't
+/// greet us, and then UDP, as something on the way can accept TCP for a peer that doesn't.
+priv fn after(how: How, connected: bool, o: Options) -> Option<How> {
+    let udp: Option<How> = if !o.utp { .None } else if o.encryption == .Require { .Some(.UdpEncrypted) } else { .Some(.Udp) }
+    match how {
+        .Plain => if connected && o.encryption != .Off { .Some(.Encrypted) } else { udp }
+        .Encrypted => udp
+        .Udp => if connected && o.encryption != .Off { .Some(.UdpEncrypted) } else { .None }
+        .UdpEncrypted => .None
+    }
 }
 
 priv fn open_peers(s: Swarm) -> u64 {
@@ -345,42 +638,86 @@ priv fn open_peers(s: Swarm) -> u64 {
 }
 
 priv fn dial(mut s: Swarm, mut poll: std.sys.Poller, o: Options) needs { std.sys.Net, std.sys.Poll } {
-    if s.queue.is_empty() || (s.known && s.pieces.left == 0) { return }
+    while !s.urgent.is_empty() && !s.is_full(o) { let _ = call(mut s, mut poll, s.urgent.pop() ?? return, o) }
+    if (s.queue.is_empty() && s.later.is_empty()) || (s.known && s.pieces.left == 0) { return }
     let working = open_peers(s)
-    let dialing = s.peers.len() - working
-    while dialing < MAX_DIALING && working < o.max_peers && !s.queue.is_empty() {
-        let pick = s.rng.below(s.queue.len())
-        let addr = s.queue.swap_remove(pick) ?? return
-        let fd: i32 = try {
-            match move std.sys.Net.connect_start(addr)? {
-                .Connected { fd } => std.os.into_raw(move fd)
-                .InProgress { fd } => std.os.into_raw(move fd)
-            }
-        } catch {
-            std.sys.IoError { .. } => {
-                forget(mut s, addr, true)
-                continue
-            }
+    let dialing: u64 = 0
+    for p in s.peers { if p.dialed && p.stage != .Open { dialing += 1 } }
+    while dialing < MAX_DIALING && working < o.max_peers {
+        let target = if !s.queue.is_empty() {
+            let pick = s.rng.below(s.queue.len())
+            s.queue.swap_remove(pick) ?? return
+        } else {
+            s.later.pop() ?? return
         }
-        // A connected socket reports writable too, so both cases finish in `on_event`.
-        add_peer(mut s, mut poll, fd, addr, true)
-        dialing += 1
+        if call(mut s, mut poll, target, o) { dialing += 1 }
     }
 }
 
-priv fn accept_all(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, o: Options) needs { std.sys.Net, std.sys.Poll } {
+/// Starts to connect to a peer.
+priv fn call(mut s: Swarm, mut poll: std.sys.Poller, t: Target, o: Options) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if t.how.over_udp() {
+        if (if t.addr.is_v4() { s.udp } else { s.udp6 }) < 0 { forget(mut s, t.addr, true); return false }
+        let conn = bloodorrent.utp.Conn.call((s.rng.next() & 0xffff).to_u16(), (s.rng.next() & 0xffff).to_u16(), s.now)
+        return add_peer(mut s, mut poll, -1, t.addr, true, t.how, t.told_by, .Some(conn))
+    }
+    let fd: i32 = try {
+        match move std.sys.Net.connect_start(t.addr)? {
+            .Connected { fd } => std.os.into_raw(move fd)
+            .InProgress { fd } => std.os.into_raw(move fd)
+        }
+    } catch { std.sys.IoError { .. } => -1 }
+    if fd < 0 { retry(mut s, t, false, o); return false }
+    // A connected socket reports writable too, so both cases finish in `on_event`.
+    add_peer(mut s, mut poll, fd, t.addr, true, t.how, t.told_by, .None)
+}
+
+/// Tries a peer that couldn't be reached in another way, or forgets it.
+priv fn retry(mut s: Swarm, t: Target, connected: bool, o: Options) {
+    if after(t.how, connected, o) is .Some(how) {
+        if s.later.len() < MAX_QUEUE { s.later.push(Target { how, ..t }); return }
+    }
+    if t.how.over_udp() && !connected { ask_for_help(mut s, t) }
+    forget(mut s, t.addr, true)
+}
+
+/// Asks the peer that told us about an address to have it call us while we call it, which gets
+/// through most routers.
+priv fn ask_for_help(mut s: Swarm, t: Target) {
+    if t.told_by == 0 { return }
+    let .Some(i) = find_peer(s, t.told_by) else { return }
+    let id = s.peers[i].hello.holepunch_id
+    if s.peers[i].stage == .Open && id != 0 { bloodorrent.wire.push_holepunch(mut s.peers[i].outbox, id, .Rendezvous, t.addr) }
+}
+
+priv fn accept_all(mut s: Swarm, mut poll: std.sys.Poller, listener: i32, o: Options) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bloodorrent.sys.Access } {
     loop {
         let l = std.os.from_raw(listener)
         let next: i32 = try {
             let fd = std.sys.Net.accept_nonblocking(l)?
             std.os.into_raw(move fd)
-        } catch { std.sys.IoError { .. } => -1 }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                // Out of descriptors, for one: the caller stays there, so don't look again at once.
+                if !(kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(20)) }
+                -1
+            }
+        }
         let _ = std.os.into_raw(move l)
         if next < 0 { return }
-        // A few more than `max_peers`, so that peers that call us get a chance.
-        if s.peers.len() >= o.max_peers + MAX_DIALING + 10 { close_fd(next); continue }
-        add_peer(mut s, mut poll, next, std.sys.SocketAddr.unspecified(0), false)
+        if s.is_full(o) || s.is_crowded() { close_fd(next); continue }
+        let _ = add_peer(mut s, mut poll, next, bloodorrent.sys.peer_of(next), false, .Plain, 0, .None)
     }
+}
+
+/// A few more than `max_peers`, so that peers that call us get a chance.
+priv fn Swarm.is_full(s: Swarm, o: Options) -> bool { s.peers.len() >= o.max_peers + MAX_DIALING + MAX_KNOCKING }
+
+/// Too many have called us and not said who they are.
+priv fn Swarm.is_crowded(s: Swarm) -> bool {
+    let n: u64 = 0
+    for p in s.peers { if !p.dialed && p.stage != .Open { n += 1 } }
+    n >= MAX_KNOCKING
 }
 
 priv fn close_fd(raw: i32) needs { std.sys.Net } {
@@ -388,24 +725,33 @@ priv fn close_fd(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn add_peer(mut s: Swarm, mut poll: std.sys.Poller, fd: i32, addr: std.sys.SocketAddr, dialed: bool) needs { std.sys.Net, std.sys.Poll } {
+/// False if the connection can't be watched.
+priv fn add_peer(mut s: Swarm, mut poll: std.sys.Poller, fd: i32, addr: std.sys.SocketAddr, dialed: bool, how: How, told_by: u64, move utp: Option<bloodorrent.utp.Conn>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if fd >= 0 {
+        let interest = std.sys.Interest.of(if dialed { .Writable } else { .Readable })
+        let ok = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: s.next_id }, interest)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            close_fd(fd)
+            if dialed { forget(mut s, addr, true) }
+            return false
+        }
+    }
+    s.push_peer(fd, addr, dialed, how, told_by, move utp)
+    true
+}
+
+priv fn Swarm.push_peer(mut s: Swarm, fd: i32, addr: std.sys.SocketAddr, dialed: bool, how: How, told_by: u64, move utp: Option<bloodorrent.utp.Conn>) {
     let id = s.next_id
     s.next_id += 1
-    let interest = std.sys.Interest.of(if dialed { .Writable } else { .Readable })
-    let ok = try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: id }, interest)?; true } catch { std.sys.IoError { .. } => false }
-    if !ok {
-        close_fd(fd)
-        if dialed { forget(mut s, addr, true) }
-        return
-    }
     s.peers.push(Peer {
-        id, fd, addr, stage: if dialed { .Connecting } else { .Greeting }, dialed,
+        id, fd, addr, stage: if dialed || how.over_udp() { .Connecting } else { .Greeting }, dialed, how, told_by, utp, post: bloodorrent.utp.Datagrams.new(), posted: 0,
+        secret: .None, incoming: .None, outgoing: .None, sealed: 0, encrypted: false, recognised: dialed,
         inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, watching_write: dialed, dead: false,
-        extended: false, hello: bloodorrent.wire.Hello {}, have: [], counted: false,
+        extended: false, fast: false, hello: bloodorrent.wire.Hello {}, have: [], has_all: false, said_have: false, favours: 0, counted: false,
         chokes_us: true, choked: true, interested: false, wanted: false,
         asked: bloodorrent.pieces.Requests.new(), pace: 0, delay: std.u64.MAX, wants: bloodorrent.pieces.Requests.new(), metadata: std.bytes.Bytes.new(), metadata_got: [],
         down_window: 0, up_window: 0, down_rate: 0, up_rate: 0, bad_pieces: 0,
-        opened: s.now, heard: s.now, spoke: s.now, fed: s.now, retry: 0,
+        opened: s.now, heard: s.now, spoke: s.now, fed: s.now, retry: 0, pex_at: 0, told: [],
     })
 }
 
@@ -420,26 +766,30 @@ priv fn forget(mut s: Swarm, addr: std.sys.SocketAddr, failed: bool) {
 }
 
 /// Closes the connections marked dead.
-priv fn sweep(mut s: Swarm, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn sweep(mut s: Swarm, mut poll: std.sys.Poller, o: Options) needs { std.sys.Net, std.sys.Poll } {
     let i = s.peers.len()
     while i > 0 {
         i -= 1
         if !s.peers[i].dead { continue }
         give_back(mut s, i)
         if s.peers[i].counted { s.pieces.count_peer(s.peers[i].have, false) }
-        std.sys.Poll.deregister(mut poll, s.peers[i].fd) ?? ()
-        close_fd(s.peers[i].fd)
+        if s.peers[i].fd >= 0 {
+            std.sys.Poll.deregister(mut poll, s.peers[i].fd) ?? ()
+            close_fd(s.peers[i].fd)
+        } else {
+            say_goodbye(mut s, i)
+        }
         if s.peers[i].dialed {
-            let addr = s.peers[i].addr
-            let failed = s.peers[i].stage != .Open || s.peers[i].bad_pieces > 0
-            forget(mut s, addr, failed)
+            let t = Target { addr: s.peers[i].addr, how: s.peers[i].how, told_by: s.peers[i].told_by }
+            let stage = s.peers[i].stage
+            if stage == .Open { forget(mut s, t.addr, s.peers[i].bad_pieces > 0) } else { retry(mut s, t, stage == .Greeting, o) }
         }
         let _ = try s.peers.swap_remove(i)
     }
 }
 
 priv fn hang_up_all(mut s: Swarm) needs { std.sys.Net } {
-    for p in s.peers { close_fd(p.fd) }
+    for i in 0..s.peers.len() { if s.peers[i].fd >= 0 { close_fd(s.peers[i].fd) } else { say_goodbye(mut s, i) } }
     s.peers.clear()
 }
 
@@ -452,15 +802,14 @@ priv fn give_back(mut s: Swarm, i: u64) {
     s.peers[i].asked.clear()
 }
 
-priv fn on_event(mut s: Swarm, mut poll: std.sys.Poller, i: u64, ev: std.sys.PollEvent, o: Options, links: Links) needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+priv fn on_event(mut s: Swarm, i: u64, ev: std.sys.PollEvent, o: Options, links: Links) needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
     if s.peers[i].dead { return }
+    let before = s.peers[i].inbox.len()
     let fd = std.os.from_raw(s.peers[i].fd)
     let ok = try {
         if s.peers[i].stage == .Connecting {
             std.sys.Net.connect_finish(fd)?
-            s.peers[i].stage = .Greeting
-            s.peers[i].opened = s.now
-            bloodorrent.wire.push_handshake(mut s.peers[i].outbox, s.info_hash, s.peer_id)
+            greet(mut s, i, o)
             true
         } else if ev.readable || ev.hangup || ev.error {
             std.sys.Net.recv_upto(fd, mut s.peers[i].inbox, READ_SIZE)? > 0
@@ -472,23 +821,122 @@ priv fn on_event(mut s: Swarm, mut poll: std.sys.Poller, i: u64, ev: std.sys.Pol
     }
     let _ = std.os.into_raw(move fd)
     if !ok { s.peers[i].dead = true; return }
-    if ev.readable {
-        s.peers[i].heard = s.now
-        // The inbox is taken out so that reading from it doesn't lock the rest of the swarm.
-        let inbox = std.mem.replace(mut s.peers[i].inbox, std.bytes.Bytes.new())
+    if ev.readable && s.peers[i].inbox.len() > before { take_in(mut s, i, before, o, links)? }
+}
+
+/// We're connected to a peer that we called: speaks first.
+priv fn greet(mut s: Swarm, i: u64, o: Options) {
+    s.peers[i].stage = .Greeting
+    s.peers[i].opened = s.now
+    let hello = std.bytes.Bytes.new()
+    bloodorrent.wire.push_handshake(mut hello, s.info_hash, s.peer_id, s.v2)
+    if s.peers[i].how == .Plain || s.peers[i].how == .Udp { s.peers[i].outbox.push_bytes(hello); return }
+    let h = bloodorrent.mse.Handshake.call(s.info_hash, s.noise(), hello, o.encryption == .Require)
+    let nothing = std.bytes.Bytes.new()
+    let _ = try h.take(mut nothing, mut s.peers[i].outbox, s.info_hash)
+    s.peers[i].secret = .Some(h)
+}
+
+/// Random bytes for an encrypted greeting. It hides from filters, not from spies, so these don't
+/// have to be secure.
+priv fn Swarm.noise(mut s: Swarm) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bloodorrent.mse.RANDOM + 8)
+    while out.len() < bloodorrent.mse.RANDOM { out.push_u64_le(s.rng.next()) }
+    out.into_vec()
+}
+
+/// Takes in what arrived in a peer's inbox after the first `before` bytes.
+priv fn take_in(mut s: Swarm, i: u64, before: u64, o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    s.peers[i].heard = s.now
+    // The inbox is taken out so that reading from it doesn't lock the rest of the swarm.
+    let inbox = std.mem.replace(mut s.peers[i].inbox, std.bytes.Bytes.new())
+    if s.peers[i].secret is .None { let end = inbox.len(); bloodorrent.mse.apply_if(mut s.peers[i].incoming, mut inbox, before, end) }
+    let ready = try { read_secret(mut s, i, mut inbox, o)? } catch { bloodorrent.mse.Broken {} => { s.peers[i].dead = true; false } }
+    if ready {
         let used: u64 = try { read_messages(mut s, i, inbox, o, links)? } catch {
             bloodorrent.wire.Broken {} => { s.peers[i].dead = true; inbox.len() }
             bloodorrent.bencode.Bad { .. } => { s.peers[i].dead = true; inbox.len() }
             _ => ?
         }
         inbox.consume(used)
-        s.peers[i].inbox = inbox
     }
+    s.peers[i].inbox = inbox
+}
+
+/// Goes on with an encrypted greeting. True once the inbox can be read.
+priv fn read_secret(mut s: Swarm, i: u64, mut inbox: std.bytes.Bytes, o: Options) -> bool fails { bloodorrent.mse.Broken } {
+    if !s.peers[i].recognised {
+        let plain = bloodorrent.mse.looks_plain(inbox) ?? return false
+        s.peers[i].recognised = true
+        if o.encryption == (if plain { .Require } else { .Off }) { fail bloodorrent.mse.Broken {} }
+        if !plain { s.peers[i].secret = .Some(bloodorrent.mse.Handshake.answer(s.noise(), o.encryption == .Require)) }
+    }
+    let .Some(h) = std.mem.take(mut s.peers[i].secret) else { return true }
+    if h.take(mut inbox, mut s.peers[i].outbox, s.info_hash)? is .More { s.peers[i].secret = .Some(h); return false }
+    s.peers[i].encrypted = h.incoming is .Some(_)
+    s.peers[i].incoming = std.mem.take(mut h.incoming)
+    s.peers[i].outgoing = std.mem.take(mut h.outgoing)
+    s.peers[i].sealed = s.peers[i].outbox.len()
+    true
+}
+
+/// Takes in what arrived for all the peers that share a UDP socket.
+priv fn take_datagrams(mut s: Swarm, socket: i32, o: Options, links: Links) needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    let fd = std.os.from_raw(socket)
+    defer std.os.into_raw(move fd)
+    // Peers that got something, and how much was in their inbox before.
+    let touched: Vec<(u64, u64)> = []
+    for _ in 0..MAX_DATAGRAMS {
+        s.datagram.clear()
+        let from = try { std.sys.Net.recv_from(fd, mut s.datagram, 2048)?.addr } catch { std.sys.IoError { .. } => break }
+        let .Some(p) = bloodorrent.utp.read(s.datagram) else { continue }
+        let found = find_utp(s, from, p)
+        if found is .None && p.kind == .Syn && !s.is_full(o) && !s.is_crowded() {
+            let conn = bloodorrent.utp.Conn.answer(p, (s.rng.next() & 0xffff).to_u16(), s.now)
+            s.push_peer(-1, from, false, .Udp, 0, .Some(conn))
+            touched.push((s.peers.len() - 1, 0))
+            continue
+        }
+        let .Some(i) = found else { continue }
+        if s.peers[i].dead { continue }
+        let known = false
+        for t in touched { if t.0 == i { known = true; break } }
+        if !known { touched.push((i, s.peers[i].inbox.len())) }
+        let .Some(c) = std.mem.take(mut s.peers[i].utp) else { continue }
+        c.on_packet(p, s.datagram, s.now, mut s.peers[i].inbox)
+        s.peers[i].utp = .Some(c)
+    }
+    for (i, before) in touched {
+        let state = if s.peers[i].utp is .Some(c) { c.state } else { bloodorrent.utp.State.Failed }
+        if s.peers[i].stage == .Connecting && state == .Open {
+            if s.peers[i].dialed { greet(mut s, i, o) } else { s.peers[i].stage = .Greeting }
+        }
+        if s.peers[i].inbox.len() > before && s.peers[i].stage != .Connecting { take_in(mut s, i, before, o, links)? }
+        if state == .Closed || state == .Failed { s.peers[i].dead = true }
+    }
+}
+
+priv fn find_utp(s: Swarm, from: std.sys.SocketAddr, p: bloodorrent.utp.Packet) -> Option<u64> {
+    for i in 0..s.peers.len() {
+        if s.peers[i].utp is .Some(c) { if c.is_for(p) && s.peers[i].addr == from { return .Some(i) } }
+    }
+    .None
+}
+
+/// Encrypts what was added to the outbox, if the connection is encrypted.
+priv fn Peer.seal(mut p: Peer) {
+    let end = p.outbox.len()
+    if p.secret is .Some(_) { return }
+    bloodorrent.mse.apply_if(mut p.outgoing, mut p.outbox, p.sealed, end)
+    p.sealed = end
 }
 
 /// Sends what the socket takes, and watches for room if something is left.
 priv fn flush(mut s: Swarm, mut poll: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    if s.peers[i].dead || s.peers[i].stage == .Connecting { return }
+    if s.peers[i].dead { return }
+    if s.peers[i].fd < 0 { flush_utp(mut s, i); return }
+    if s.peers[i].stage == .Connecting { return }
+    s.peers[i].seal()
     let fd = std.os.from_raw(s.peers[i].fd)
     let ok = try {
         while s.peers[i].sent < s.peers[i].outbox.len() {
@@ -500,9 +948,7 @@ priv fn flush(mut s: Swarm, mut poll: std.sys.Poller, i: u64) needs { std.sys.Ne
     } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
     let _ = std.os.into_raw(move fd)
     if !ok { s.peers[i].dead = true; return }
-    let sent = s.peers[i].sent
-    s.peers[i].outbox.consume(sent)
-    s.peers[i].sent = 0
+    s.peers[i].drop_sent()
     let waiting = !s.peers[i].outbox.is_empty()
     if waiting != s.peers[i].watching_write {
         let interest = std.sys.Interest.of(.Readable)
@@ -514,20 +960,79 @@ priv fn flush(mut s: Swarm, mut poll: std.sys.Poller, i: u64) needs { std.sys.Ne
     }
 }
 
+priv fn Peer.drop_sent(mut p: Peer) {
+    let sent = p.sent
+    p.outbox.consume(sent)
+    p.sealed = p.sealed.saturating_sub(sent)
+    p.sent = 0
+}
+
+/// Hands the outbox to a uTP connection, and sends the datagrams that makes.
+priv fn flush_utp(mut s: Swarm, i: u64) needs { std.sys.Net } {
+    if !post(mut s, i) { return }
+    let .Some(c) = std.mem.take(mut s.peers[i].utp) else { return }
+    if s.peers[i].stage != .Connecting && !s.peers[i].outbox.is_empty() {
+        s.peers[i].seal()
+        s.peers[i].sent = c.push(s.peers[i].outbox)
+        if s.peers[i].sent > 0 { s.peers[i].spoke = s.now }
+        s.peers[i].drop_sent()
+    }
+    // What we haven't read yet leaves the peer less room.
+    c.held = s.peers[i].inbox.len()
+    for _ in 0..MAX_FLUSHES {
+        c.flush(s.now, mut s.peers[i].post)
+        if s.peers[i].post.is_empty() || !post(mut s, i) || c.next_wake() > s.now { break }
+    }
+    if c.state == .Failed { s.peers[i].dead = true }
+    s.peers[i].utp = .Some(c)
+}
+
+/// Sends a uTP connection's datagrams. False if the socket is full; the rest is sent later.
+priv fn post(mut s: Swarm, i: u64) -> bool needs { std.sys.Net } {
+    let raw = if s.peers[i].addr.is_v4() { s.udp } else { s.udp6 }
+    if !s.peers[i].post.is_empty() && raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        defer std.os.into_raw(move fd)
+        while s.peers[i].posted < s.peers[i].post.len() {
+            let full = try { let _ = std.sys.Net.send_to(fd, s.peers[i].addr, s.peers[i].post.at(s.peers[i].posted))?; false } catch {
+                // Another failure counts as a lost datagram, which uTP can handle.
+                std.sys.IoError { kind, .. } => kind is .WouldBlock
+            }
+            if full { s.crowded = true; return false }
+            s.peers[i].posted += 1
+        }
+    }
+    s.peers[i].post.clear()
+    s.peers[i].posted = 0
+    true
+}
+
+/// Tells a uTP peer that we're leaving.
+priv fn say_goodbye(mut s: Swarm, i: u64) needs { std.sys.Net } {
+    let .Some(c) = std.mem.take(mut s.peers[i].utp) else { return }
+    c.hang_up(s.now, mut s.peers[i].post)
+    let _ = post(mut s, i)
+}
+
 // Messages
 
 /// Handles each whole message in `inbox`, and returns how many bytes they took.
-priv fn read_messages(mut s: Swarm, i: u64, inbox: std.bytes.Bytes, o: Options, links: Links) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, bloodorrent.wire.Broken, bloodorrent.bencode.Bad } {
+priv fn read_messages(mut s: Swarm, i: u64, inbox: std.bytes.Bytes, o: Options, links: Links) -> u64 needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, bloodorrent.wire.Broken, bloodorrent.bencode.Bad } {
     let at: u64 = 0
     if s.peers[i].stage == .Greeting {
         if inbox.len() < bloodorrent.wire.HANDSHAKE { return 0 }
-        s.peers[i].extended = bloodorrent.wire.read_handshake(inbox, s.info_hash)?
+        let offers = bloodorrent.wire.read_handshake(inbox, s.info_hash)?
+        s.peers[i].extended = offers.extended
+        s.peers[i].fast = offers.fast
         // Trackers and other peers list us too.
         if bloodorrent.wire.same(inbox.view_range(48, 68), s.peer_id) { fail bloodorrent.wire.Broken {} }
         open_up(mut s, i)
         at = bloodorrent.wire.HANDSHAKE
     }
+    // More than this is only waiting for a peer that asks a lot and reads nothing.
+    let most = MAX_OUTBOX + s.info.raw.len()
     while !s.peers[i].dead {
+        if s.peers[i].outbox.len() > most { fail bloodorrent.wire.Broken {} }
         let .Some((msg, end)) = bloodorrent.wire.next(inbox, at)? else { break }
         on_message(mut s, i, msg, inbox, o, links)?
         at = end
@@ -537,21 +1042,30 @@ priv fn read_messages(mut s: Swarm, i: u64, inbox: std.bytes.Bytes, o: Options, 
 
 /// The handshakes are done: says what we have.
 priv fn open_up(mut s: Swarm, i: u64) {
-    if !s.peers[i].dialed { bloodorrent.wire.push_handshake(mut s.peers[i].outbox, s.info_hash, s.peer_id) }
+    if !s.peers[i].dialed { bloodorrent.wire.push_handshake(mut s.peers[i].outbox, s.info_hash, s.peer_id, s.v2) }
     s.peers[i].stage = .Open
+    s.peers[i].pex_at = s.now + PEX_FIRST
     s.peers[i].fed = s.now
     if s.peers[i].extended { bloodorrent.wire.push_hello(mut s.peers[i].outbox, s.info.raw.len(), s.port) }
     if s.known {
-        if s.pieces.left < s.info.total { bloodorrent.wire.push_bitfield(mut s.peers[i].outbox, s.pieces.have) }
+        s.tell_have(i)
         count_in(mut s, i)
-    }
+    } else if s.peers[i].fast { bloodorrent.wire.push_have_none(mut s.peers[i].outbox) }
+}
+
+/// Says which pieces we have. Nothing is said if there are none, unless the peer expects it.
+priv fn Swarm.tell_have(mut s: Swarm, i: u64) {
+    if s.pieces.missing == 0 && s.peers[i].fast { bloodorrent.wire.push_have_all(mut s.peers[i].outbox); return }
+    let any: u8 = 0
+    for b in s.pieces.have { any |= b }
+    if any != 0 { bloodorrent.wire.push_bitfield(mut s.peers[i].outbox, s.pieces.have) } else if s.peers[i].fast { bloodorrent.wire.push_have_none(mut s.peers[i].outbox) }
 }
 
 /// Fits what a peer has to the torrent's piece count, and counts it.
 priv fn count_in(mut s: Swarm, i: u64) {
     let count = s.pieces.count()
     let bits: Vec<u8> = Vec.filled((count + 7) / 8, 0)
-    for p in 0..count { if bloodorrent.pieces.has_bit(s.peers[i].have, p) { bloodorrent.pieces.set_bit(mut bits, p) } }
+    for p in 0..count { if s.peers[i].has_all || bloodorrent.pieces.has_bit(s.peers[i].have, p) { bloodorrent.pieces.set_bit(mut bits, p) } }
     s.pieces.count_peer(bits, true)
     s.peers[i].have = bits
     s.peers[i].counted = true
@@ -567,7 +1081,7 @@ priv fn update_interest(mut s: Swarm, i: u64) {
     }
 }
 
-priv fn on_message(mut s: Swarm, i: u64, msg: bloodorrent.wire.Msg, inbox: std.bytes.Bytes, o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, bloodorrent.wire.Broken, bloodorrent.bencode.Bad } {
+priv fn on_message(mut s: Swarm, i: u64, msg: bloodorrent.wire.Msg, inbox: std.bytes.Bytes, o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, bloodorrent.wire.Broken, bloodorrent.bencode.Bad } {
     match msg {
         .KeepAlive | .Unknown => {}
         .Choke => {
@@ -585,6 +1099,7 @@ priv fn on_message(mut s: Swarm, i: u64, msg: bloodorrent.wire.Msg, inbox: std.b
         .NotInterested => s.peers[i].interested = false
         .Have(piece) => on_have(mut s, i, piece)?
         .Bitfield { from, to } => {
+            s.peers[i].say_once()?
             if s.peers[i].counted { s.pieces.count_peer(s.peers[i].have, false) }
             s.peers[i].have = inbox.view_range(from, to).to_vec()
             if s.known {
@@ -595,12 +1110,39 @@ priv fn on_message(mut s: Swarm, i: u64, msg: bloodorrent.wire.Msg, inbox: std.b
         .Request(b) => {
             let fits = s.known && b.piece < s.pieces.count() && s.pieces.is_done(b.piece) && b.len > 0 && b.len <= MAX_BLOCK
                 && b.begin + b.len <= s.pieces.size_of(b.piece)
-            if fits && !s.peers[i].choked && s.peers[i].wants.len() < MAX_WANTS { s.peers[i].wants.push(b, s.now) }
+            if fits && !s.peers[i].choked && s.peers[i].wants.len() < MAX_WANTS { s.peers[i].wants.push(b, s.now) } else if s.peers[i].fast { bloodorrent.wire.push_reject(mut s.peers[i].outbox, b) }
         }
-        .Cancel(b) => { let _ = s.peers[i].wants.take(b.piece, b.begin) }
+        .HaveAll | .HaveNone => {
+            s.peers[i].say_once()?
+            if s.peers[i].counted { s.pieces.count_peer(s.peers[i].have, false) }
+            s.peers[i].counted = false
+            s.peers[i].have = []
+            s.peers[i].has_all = msg == .HaveAll
+            if s.known { count_in(mut s, i) }
+        }
+        .Reject(b) => {
+            if s.peers[i].asked.take(b.piece, b.begin) is .Some(_) {
+                s.pieces.release(b)
+                s.unused += b.len
+                // It would only say no again.
+                s.peers[i].retry = s.now + SECOND
+            }
+        }
+        .HashRequest { from } => on_hash_request(mut s, i, bloodorrent.wire.read_range(inbox, from))
+        .Hashes { from, to } => on_hashes(mut s, i, bloodorrent.wire.read_range(inbox, from), inbox.view_range(from + bloodorrent.wire.HASH_RANGE, to), o, links)?
+        .Suggest(_) | .AllowedFast(_) | .HashReject { .. } => {}
+        .Cancel(b) => {
+            if s.peers[i].wants.take(b.piece, b.begin) is .Some(_) { if s.peers[i].fast { bloodorrent.wire.push_reject(mut s.peers[i].outbox, b) } }
+        }
         .Piece { piece, begin, from, to } => on_block(mut s, i, piece, begin, inbox.view_range(from, to), links.jobs)
         .Extended { id, from, to } => on_extended(mut s, i, id, inbox.view_range(from, to), o, links)?
     }
+}
+
+/// What a peer has is said as a whole only once, as it's a lot of work to take in.
+priv fn Peer.say_once(mut p: Peer) fails { bloodorrent.wire.Broken } {
+    if p.said_have { fail bloodorrent.wire.Broken {} }
+    p.said_have = true
 }
 
 priv fn on_have(mut s: Swarm, i: u64, piece: u64) fails { bloodorrent.wire.Broken } {
@@ -615,9 +1157,12 @@ priv fn on_have(mut s: Swarm, i: u64, piece: u64) fails { bloodorrent.wire.Broke
 
 priv fn on_block(mut s: Swarm, i: u64, piece: u64, begin: u64, data: [u8], jobs: std.sync.Channel<bloodorrent.storage.Job>) {
     s.downloaded += data.len()
-    s.peers[i].down_window += data.len()
-    s.peers[i].fed = s.now
-    if s.peers[i].asked.take(piece, begin) is .Some(m) { s.peers[i].learn(s.now - m.at, m.place) }
+    // What we didn't ask for doesn't make it a good peer.
+    if s.peers[i].asked.take(piece, begin) is .Some(m) {
+        s.peers[i].down_window += data.len()
+        s.peers[i].fed = s.now
+        s.peers[i].learn(s.now - m.at, m.place)
+    }
     match s.pieces.store(piece, begin, data, s.peers[i].id) {
         .Unneeded => {}
         .Kept { shared } => if shared { cancel_copies(mut s, piece, begin) }
@@ -641,10 +1186,12 @@ priv fn cancel_copies(mut s: Swarm, piece: u64, begin: u64) {
 }
 
 /// Takes in a worker's verdict on a piece.
-priv fn settle(mut s: Swarm, move done: bloodorrent.storage.Checked) fails { std.sys.IoError } {
+pub fn settle(mut s: Swarm, move done: bloodorrent.storage.Checked) fails { std.sys.IoError } {
     if done.trouble is .Some(e) { fail e.clone() }
+    s.fresh = true
     let (piece, good) = (done.piece, done.good)
     let senders = s.pieces.settle(piece, good, done.data)
+    if !good { for id in senders { if id >= FIRST_WEB { blame_web(mut s, id - FIRST_WEB) } } }
     for i in 0..s.peers.len() {
         if good {
             if s.peers[i].stage == .Open { bloodorrent.wire.push_have(mut s.peers[i].outbox, piece) }
@@ -656,23 +1203,175 @@ priv fn settle(mut s: Swarm, move done: bloodorrent.storage.Checked) fails { std
     }
 }
 
-priv fn on_extended(mut s: Swarm, i: u64, id: u8, d: [u8], o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, bloodorrent.bencode.Bad } {
+priv fn on_extended(mut s: Swarm, i: u64, id: u8, d: [u8], o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, bloodorrent.bencode.Bad } {
     if id == 0 {
         s.peers[i].hello = bloodorrent.wire.read_hello(d)?
         let h = s.peers[i].hello
-        if !s.known && h.metadata_id != 0 && h.metadata_len > 0 && h.metadata_len <= MAX_METADATA {
+        if !s.known && s.peers[i].metadata.is_empty() && h.metadata_id != 0 && h.metadata_len > 0 && h.metadata_len <= MAX_METADATA {
             let parts = (h.metadata_len - 1) / bloodorrent.metainfo.BLOCK + 1
             s.peers[i].metadata = std.bytes.Bytes.zeroed(h.metadata_len)
             s.peers[i].metadata_got = Vec.filled(parts, false)
             for part in 0..parts { bloodorrent.wire.push_metadata_request(mut s.peers[i].outbox, h.metadata_id, part) }
         }
     } else if id == bloodorrent.wire.OUR_PEX {
-        if !s.info.private { for a in bloodorrent.wire.read_pex(d)? { enqueue(mut s, a) } }
+        let from = s.peers[i].id
+        if !s.info.private { for a in bloodorrent.wire.read_pex(d)? { enqueue(mut s, a, from, o) } }
+    } else if id == bloodorrent.wire.OUR_HOLEPUNCH {
+        if !s.info.private { if (try bloodorrent.wire.read_holepunch(d)).ok() is .Some(m) { on_holepunch(mut s, i, m.0, m.1, o) } }
     } else if id == bloodorrent.wire.OUR_METADATA {
         let m = bloodorrent.wire.read_metadata(d)?
         if m.kind == 0 { send_metadata(mut s, i, m.part) }
-        if m.kind == 1 && !s.known { on_metadata(mut s, i, m.part, d[m.data..], o, links)? }
+        if m.kind == 1 && !s.known && s.draft is .None { on_metadata(mut s, i, m.part, d[m.data..], o, links)? }
     }
+}
+
+/// Two peers that can't reach each other meet through one that both are connected to: it tells
+/// both to call at the same time.
+priv fn on_holepunch(mut s: Swarm, i: u64, kind: bloodorrent.wire.Punch, addr: std.sys.SocketAddr, o: Options) {
+    match kind {
+        .Rendezvous => {
+            for k in 0..s.peers.len() {
+                let id = s.peers[k].hello.holepunch_id
+                if k == i || s.peers[k].stage != .Open || s.peers[k].address() != addr || id == 0 { continue }
+                let (caller, caller_id) = (s.peers[i].addr, s.peers[i].hello.holepunch_id)
+                bloodorrent.wire.push_holepunch(mut s.peers[k].outbox, id, .Connect, caller)
+                bloodorrent.wire.push_holepunch(mut s.peers[i].outbox, caller_id, .Connect, addr)
+                return
+            }
+            let id = s.peers[i].hello.holepunch_id
+            if id != 0 { bloodorrent.wire.push_holepunch(mut s.peers[i].outbox, id, .Error(bloodorrent.wire.NOT_CONNECTED), addr) }
+        }
+        .Connect => {
+            if s.peers[i].favours >= MAX_FAVOURS { return }
+            s.peers[i].favours += 1
+            if o.utp { call_soon(mut s, addr, if o.encryption == .Require { .UdpEncrypted } else { .Udp }) }
+        }
+        .Error(_) => {}
+    }
+}
+
+/// Where others can call the peer. One that called us says so in its hello.
+priv fn Peer.address(p: Peer) -> std.sys.SocketAddr { if p.dialed || p.hello.port == 0 { p.addr } else { p.addr.with_port(p.hello.port) } }
+
+/// Tells a peer about others that we're connected to, once each.
+priv fn send_pex(mut s: Swarm, i: u64) {
+    let id = s.peers[i].hello.pex_id
+    if id == 0 || s.info.private { return }
+    let new: Vec<std.sys.SocketAddr> = []
+    for k in 0..s.peers.len() {
+        if k == i || s.peers[k].stage != .Open || s.peers[k].address().port() == 0 { continue }
+        // Only those that can be called: we did, or they said where.
+        if !s.peers[k].dialed && s.peers[k].hello.port == 0 { continue }
+        let addr = s.peers[k].address()
+        if s.peers[i].told.contains(addr) { continue }
+        new.push(addr)
+        if new.len() == PEX_SIZE { break }
+    }
+    if new.is_empty() { return }
+    s.peers[i].pex_at = s.now + PEX_EVERY
+    bloodorrent.wire.push_pex(mut s.peers[i].outbox, id, new, [])
+    s.peers[i].told.append_move(new)
+}
+
+// Web seeds
+
+/// Gives each web seed enough to do.
+priv fn ask_web(mut s: Swarm, links: Links) {
+    if !s.known || s.pieces.left == 0 || s.web.is_empty() || (s.ticks < HEAD_START && !s.sources.is_empty()) { return }
+    // Near the end, peers get what a web seed is slow to send.
+    if s.pieces.untouched == 0 {
+        for c in s.claims { if s.now - c.since > WEB_LATE { for p in c.first..c.first + c.count { s.pieces.unclaim(p) } } }
+    }
+    if s.pieces.checking.len() * s.info.piece_len > MAX_UNSAVED { return }
+    let most = std.num.max(bloodorrent.web.FETCH_SIZE / s.info.piece_len, 1)
+    choose_web(mut s)
+    for k in 0..s.web.len() {
+        while s.web[k].on && !s.web[k].off && s.web[k].busy < bloodorrent.web.AT_ONCE && s.now >= s.web[k].retry {
+            if s.pieces.untouched == 0 || !links.down.take(s.now, bloodorrent.metainfo.BLOCK) { return }
+            let .Some((first, count)) = s.pieces.claim(most) else { return }
+            let f = bloodorrent.web.fetch(s.info, k, s.web[k].url, first, count)
+            let bytes: u64 = 0
+            for p in f.parts { bytes += p.len }
+            links.down.charge(bytes.saturating_sub(bloodorrent.metainfo.BLOCK))
+            s.claims.push(Claim { seed: k, first, count, since: s.now })
+            s.web[k].busy += 1
+            let _ = links.fetches.try_send(f)
+        }
+    }
+}
+
+/// Some torrents list hundreds of mirrors: uses a few at random, and others for those that fail.
+priv fn choose_web(mut s: Swarm) {
+    let used: u64 = 0
+    let free: Vec<u64> = []
+    for k in 0..s.web.len() {
+        if s.web[k].off { continue }
+        if s.web[k].on { used += 1 } else if s.now >= s.web[k].retry { free.push(k) }
+    }
+    while used < bloodorrent.web.SERVERS && !free.is_empty() {
+        let pick = free.swap_remove(s.rng.below(free.len())) ?? return
+        s.web[pick].on = true
+        used += 1
+    }
+}
+
+/// Makes room for other mirrors, if there are any, where one is hardly worth waiting for.
+priv fn drop_slow_web(mut s: Swarm) {
+    // Not if everything is slow.
+    if s.web.len() <= bloodorrent.web.SERVERS || s.rate < 10 * SLOW_WEB { return }
+    for k in 0..s.web.len() {
+        if !s.web[k].on || s.web[k].off || s.web[k].rate >= SLOW_WEB { continue }
+        s.web[k].state = "too slow"
+        s.rest_web(k)
+    }
+}
+
+/// Lets others take the place of a web seed for a while.
+priv fn Swarm.rest_web(mut s: Swarm, k: u64) {
+    s.web[k].on = false
+    s.web[k].fails = 0
+    s.web[k].retry = s.now + WEB_REST
+}
+
+priv fn on_fetched(mut s: Swarm, move f: bloodorrent.web.Fetched, jobs: std.sync.Channel<bloodorrent.storage.Job>) {
+    for k in 0..s.claims.len() {
+        if s.claims[k].seed == f.seed && s.claims[k].first == f.first { let _ = try s.claims.swap_remove(k); break }
+    }
+    s.web[f.seed].busy -= 1
+    if f.data.is_empty() {
+        for p in f.first..f.first + f.count {
+            s.pieces.unclaim(p)
+            s.unused += s.info.size_of(p)
+        }
+        s.web[f.seed].state = f.trouble.clone()
+        s.web[f.seed].fails += 1
+        s.web[f.seed].retry = s.now + s.web[f.seed].fails * 5 * SECOND
+        // A server that says that it doesn't have the files won't have them later.
+        let hopeless = f.trouble.starts_with("HTTP status 4") || f.trouble == bloodorrent.tracker.NO_TLS || f.trouble == bloodorrent.tracker.NO_HOST
+        if hopeless { s.web[f.seed].off = true } else if s.web[f.seed].fails >= MAX_WEB_FAILS { s.rest_web(f.seed) }
+        return
+    }
+    s.web[f.seed].fails = 0
+    s.web[f.seed].state = "works"
+    s.web[f.seed].window += f.data.len()
+    s.downloaded += f.data.len()
+    let at: u64 = 0
+    for p in f.first..f.first + f.count {
+        let size = s.info.size_of(p)
+        if s.pieces.fetched(p, FIRST_WEB + f.seed) {
+            let data = s.pieces.buffer(size)
+            let room = data.slice_mut(0, size)
+            let _ = room.copy_from(f.data.view_range(at, at + size))
+            let _ = jobs.try_send(bloodorrent.storage.job(s.store, s.info, p, data))
+        }
+        at += size
+    }
+}
+
+/// A web seed sent a piece that's wrong.
+priv fn blame_web(mut s: Swarm, k: u64) {
+    s.web[k].off = true
+    s.web[k].state = "sent wrong data"
 }
 
 priv fn send_metadata(mut s: Swarm, i: u64, part: u64) {
@@ -690,7 +1389,7 @@ priv fn send_metadata(mut s: Swarm, i: u64, part: u64) {
 
 /// Keeps a part of the info dictionary. Each peer's parts are kept apart, so one that sends
 /// rubbish can't spoil another's.
-priv fn on_metadata(mut s: Swarm, i: u64, part: u64, data: [u8], o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+priv fn on_metadata(mut s: Swarm, i: u64, part: u64, data: [u8], o: Options, links: Links) needs { std.sys.Fs, std.tasks.Tasks, bloodorrent.sys.Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
     if part >= s.peers[i].metadata_got.len() { return }
     let start = part * bloodorrent.metainfo.BLOCK
     let end = std.num.min(start + bloodorrent.metainfo.BLOCK, s.peers[i].metadata.len())
@@ -701,8 +1400,8 @@ priv fn on_metadata(mut s: Swarm, i: u64, part: u64, data: [u8], o: Options, lin
     if s.peers[i].metadata_got.contains(false) { return }
     let whole = std.mem.replace(mut s.peers[i].metadata, std.bytes.Bytes.new())
     s.peers[i].metadata_got.clear()
-    if !bloodorrent.wire.same(std.crypto.sha1(whole), s.info_hash) { s.peers[i].dead = true; return }
-    let _ = begin(mut s, bloodorrent.metainfo.parse_info(whole)?, o, links)?
+    let .Some(info) = bloodorrent.metainfo.info_for(s.info_hash, whole, b"")? else { s.peers[i].dead = true; return }
+    let _ = know(mut s, info, o, links)?
 }
 
 // Requests and uploads
@@ -722,7 +1421,7 @@ priv fn Swarm.depth(s: Swarm, i: u64) -> u64 {
     let p = s.peers[i]
     let most = std.num.clamp(p.hello.reqq, 1, MAX_DEPTH)
     if p.pace == 0 { return std.num.min(FIRST_DEPTH, most) }
-    let queue = if s.rate == 0 { LONGEST_QUEUE } else { std.num.clamp(s.pieces.left * 250 / s.rate * (SECOND / 1000), SHORTEST_QUEUE, LONGEST_QUEUE) }
+    let queue = if s.rate == 0 { LONGEST_QUEUE } else { std.num.clamp(std.num.min(s.pieces.left * 250 / s.rate, 1000) * (SECOND / 1000), SHORTEST_QUEUE, LONGEST_QUEUE) }
     let time = (p.delay * 2 + queue) / 1000
     std.num.min(std.num.max(p.pace * time / (SECOND / 1000), MIN_DEPTH), most)
 }
@@ -758,6 +1457,7 @@ priv fn serve(mut s: Swarm, mut poll: std.sys.Poller, i: u64, limit: bloodorrent
         while s.peers[i].outbox.len() < OUTBOX_TARGET && s.peers[i].wants.len() > 0 {
             if !limit.take(s.now, bloodorrent.metainfo.BLOCK) { limited = true; break }
             let .Some(b) = s.peers[i].wants.pop() else { break }
+            limit.charge(b.len.saturating_sub(bloodorrent.metainfo.BLOCK))
             bloodorrent.wire.push_piece_head(mut s.peers[i].outbox, b)
             bloodorrent.storage.read(s.store, s.info, b.piece * s.info.piece_len + b.begin, b.len, mut s.peers[i].outbox)?
             s.uploaded += b.len
@@ -779,8 +1479,10 @@ priv fn unchoked(s: Swarm) -> u64 {
 priv fn set_choked(mut s: Swarm, i: u64, on: bool) {
     if s.peers[i].choked == on { return }
     s.peers[i].choked = on
-    if on { s.peers[i].wants.clear() }
     bloodorrent.wire.push_choke(mut s.peers[i].outbox, on)
+    if !on { return }
+    if s.peers[i].fast { for b in s.peers[i].wants.waiting() { bloodorrent.wire.push_reject(mut s.peers[i].outbox, b) } }
+    s.peers[i].wants.clear()
 }
 
 /// Uploads go to the peers that send us most (or take most, once we're done), and to one picked
@@ -813,7 +1515,11 @@ priv fn tick(mut s: Swarm, o: Options) {
         s.peers[i].down_rate = (before * 3 + s.peers[i].down_window) / 4
         total += s.peers[i].down_window
         s.peers[i].up_rate = (s.peers[i].up_rate * 3 + s.peers[i].up_window) / 4
+        // Most peers are quiet most of the time, and don't have to keep room for hundreds of blocks.
+        if s.peers[i].down_window == 0 && s.peers[i].inbox.is_empty() { s.peers[i].inbox = std.bytes.Bytes.new() }
+        if s.peers[i].up_window == 0 && s.peers[i].outbox.is_empty() { s.peers[i].outbox = std.bytes.Bytes.new() }
         s.peers[i].down_window = 0
+        s.peers[i].favours = s.peers[i].favours.saturating_sub(1)
         s.peers[i].up_window = 0
         if s.peers[i].stage != .Open {
             if s.now - s.peers[i].opened > DIAL_TIMEOUT { s.peers[i].dead = true }
@@ -828,7 +1534,18 @@ priv fn tick(mut s: Swarm, o: Options) {
         if stalled || silent || useless { s.peers[i].dead = true }
         if s.now - s.peers[i].spoke > KEEP_ALIVE { bloodorrent.wire.push_keep_alive(mut s.peers[i].outbox) }
     }
+    for w in mut s.web {
+        w.rate = (w.rate * 3 + w.window) / 4
+        total += w.window
+        w.window = 0
+    }
+    if complete { s.seeded += 1 }
+    for i in 0..s.peers.len() { if s.peers[i].stage == .Open && s.now >= s.peers[i].pex_at { send_pex(mut s, i) } }
     s.rate = if s.rate == 0 { total } else { (s.rate + total) / 2 }
+    if s.draft is .Some(_) { ask_for_hashes(mut s) }
+    if s.ticks % SLOW_AFTER == SLOW_AFTER - 1 { drop_slow_web(mut s) }
     if s.ticks % 10 == 0 { choose_uploads(mut s) }
+    // Those that couldn't be reached may be back.
+    if s.ticks % FORGIVE_EVERY == FORGIVE_EVERY - 1 || s.failures.len() > MAX_FAILED { s.failures.clear() }
     s.ticks += 1
 }

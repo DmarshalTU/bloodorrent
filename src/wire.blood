@@ -10,6 +10,7 @@ const MAX_FRAME: u64 = 1_048_576
 /// The number we ask peers to use when they send us each extension message.
 pub const OUR_METADATA: u8 = 1
 pub const OUR_PEX: u8 = 2
+pub const OUR_HOLEPUNCH: u8 = 3
 
 /// How many requests we queue for each peer.
 pub const OUR_QUEUE: u64 = 2000
@@ -21,6 +22,12 @@ pub struct Broken {}
 /// A block: `len` bytes at `begin` in piece `piece`.
 @derive(Copy, Eq, Show)
 pub struct Block { piece: u64, begin: u64, len: u64 }
+
+/// Some hashes of the tree of the file with this root (BEP 52): `len` of them from `index` on, in
+/// the layer that's `base` above the leaves. `proofs` is how many layers above that one to prove
+/// them with.
+@derive(Copy, Eq, Show)
+pub struct HashRange { root: [u8; 32], base: u64, index: u64, len: u64, proofs: u64 }
 
 /// One message. `from` and `to` are offsets in the bytes it was read from.
 @derive(Copy, Eq, Show)
@@ -36,21 +43,41 @@ pub enum Msg {
     Piece { piece: u64, begin: u64, from: u64, to: u64 }
     Cancel(Block)
     Extended { id: u8, from: u64, to: u64 }
+    /// From the fast extension (BEP 6): the peer has every piece, or none.
+    HaveAll
+    HaveNone
+    /// The peer won't send a block it was asked for.
+    Reject(Block)
+    /// A piece the peer would like us to ask for, and one it sends even while it chokes us.
+    Suggest(u64)
+    AllowedFast(u64)
+    /// `read_range` at `from` says which hashes. They aren't in here to keep messages small.
+    HashRequest { from: u64 }
+    /// The hashes, between `from + HASH_RANGE` and `to`.
+    Hashes { from: u64, to: u64 }
+    HashReject { from: u64 }
     Unknown
 }
 
-pub fn push_handshake(mut out: std.bytes.Bytes, info_hash: [u8], peer_id: [u8]) {
+/// What a peer supports besides the basic protocol.
+@derive(Copy, Eq, Show)
+pub struct Offers { extended: bool, fast: bool, v2: bool }
+
+/// `v2` is for torrents that run with v2 rules. For a hybrid that runs as v1 it has to be off, as
+/// it would invite the peer to switch to the v2 hash.
+pub fn push_handshake(mut out: std.bytes.Bytes, info_hash: [u8], peer_id: [u8], v2: bool) {
     out.push_bytes(PROTOCOL)
-    // Byte 5, bit 0x10: we support extension messages.
-    out.push_bytes(b"\x00\x00\x00\x00\x00\x10\x00\x00")
+    // Byte 5, bit 0x10: extension messages. Byte 7, bit 0x04: the fast extension, bit 0x10: v2.
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x10\x00")
+    out.push_byte(if v2 { 0x14 } else { 0x04 })
     out.push_bytes(info_hash)
     out.push_bytes(peer_id)
 }
 
-/// Checks the 68-byte handshake at the start of `d`: whether the peer supports extension messages.
-pub fn read_handshake(d: [u8], info_hash: [u8]) -> bool fails { Broken } {
+/// Checks the 68-byte handshake at the start of `d`, and says what the peer supports.
+pub fn read_handshake(d: [u8], info_hash: [u8]) -> Offers fails { Broken } {
     if d.len() < HANDSHAKE || !same(d[0..20], PROTOCOL) || !same(d[28..48], info_hash) { fail Broken {} }
-    d[25] & 16 != 0
+    Offers { extended: d[25] & 0x10 != 0, fast: d[27] & 0x04 != 0, v2: d[27] & 0x10 != 0 }
 }
 
 pub fn same(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Equal }
@@ -75,6 +102,14 @@ pub fn next(d: [u8], at: u64) -> Option<(Msg, u64)> fails { Broken } {
         6 => { need(size == 12)?; .Request(block_at(d, body)) }
         7 => { need(size > 8)?; .Piece { piece: u32_at(d, body), begin: u32_at(d, body + 4), from: body + 8, to: end } }
         8 => { need(size == 12)?; .Cancel(block_at(d, body)) }
+        13 => { need(size == 4)?; .Suggest(u32_at(d, body)) }
+        14 => { need(size == 0)?; .HaveAll }
+        15 => { need(size == 0)?; .HaveNone }
+        16 => { need(size == 12)?; .Reject(block_at(d, body)) }
+        17 => { need(size == 4)?; .AllowedFast(u32_at(d, body)) }
+        21 => { need(size == HASH_RANGE)?; .HashRequest { from: body } }
+        22 => { need(size > HASH_RANGE && (size - HASH_RANGE) % 32 == 0)?; .Hashes { from: body, to: end } }
+        23 => { need(size == HASH_RANGE)?; .HashReject { from: body } }
         20 => { need(size >= 1)?; .Extended { id: d[body], from: body + 1, to: end } }
         _ => .Unknown
     }
@@ -89,6 +124,14 @@ priv fn u32_at(d: [u8], at: u64) -> u64 {
 
 priv fn block_at(d: [u8], at: u64) -> Block {
     Block { piece: u32_at(d, at), begin: u32_at(d, at + 4), len: u32_at(d, at + 8) }
+}
+
+/// The length of a `HashRange` in a message.
+pub const HASH_RANGE: u64 = 48
+
+/// The range in a hash message that starts at `at`.
+pub fn read_range(d: [u8], at: u64) -> HashRange {
+    HashRange { root: bloodorrent.merkle.hash_in(d, at), base: u32_at(d, at + 32), index: u32_at(d, at + 36), len: u32_at(d, at + 40), proofs: u32_at(d, at + 44) }
 }
 
 pub fn push_keep_alive(mut out: std.bytes.Bytes) { out.push_u32_be(0) }
@@ -117,6 +160,29 @@ pub fn push_bitfield(mut out: std.bytes.Bytes, bits: [u8]) {
 pub fn push_request(mut out: std.bytes.Bytes, b: Block) { push_block(mut out, 6, b) }
 pub fn push_cancel(mut out: std.bytes.Bytes, b: Block) { push_block(mut out, 8, b) }
 
+/// Only for peers that support the fast extension, as are `push_have_all` and `push_have_none`.
+pub fn push_reject(mut out: std.bytes.Bytes, b: Block) { push_block(mut out, 16, b) }
+
+/// These take the place of the bitfield.
+pub fn push_have_all(mut out: std.bytes.Bytes) { push_plain(mut out, 14) }
+pub fn push_have_none(mut out: std.bytes.Bytes) { push_plain(mut out, 15) }
+
+pub fn push_hash_request(mut out: std.bytes.Bytes, r: HashRange) { push_range(mut out, 21, r, 0) }
+pub fn push_hash_reject(mut out: std.bytes.Bytes, r: HashRange) { push_range(mut out, 23, r, 0) }
+
+/// The start of an answer to `r`; `count` hashes have to follow.
+pub fn push_hashes_head(mut out: std.bytes.Bytes, r: HashRange, count: u64) { push_range(mut out, 22, r, count * 32) }
+
+priv fn push_range(mut out: std.bytes.Bytes, id: u8, r: HashRange, more: u64) {
+    out.push_u32_be((1 + HASH_RANGE + more).to_u32())
+    out.push_byte(id)
+    out.push_bytes(r.root)
+    out.push_u32_be(r.base.to_u32())
+    out.push_u32_be(r.index.to_u32())
+    out.push_u32_be(r.len.to_u32())
+    out.push_u32_be(r.proofs.to_u32())
+}
+
 priv fn push_block(mut out: std.bytes.Bytes, id: u8, b: Block) {
     out.push_u32_be(13)
     out.push_byte(id)
@@ -144,27 +210,66 @@ priv fn push_extended(mut out: std.bytes.Bytes, id: u8, head: str, tail: [u8]) {
 /// Says which extension messages we take, and how long the info dictionary is if we have it.
 pub fn push_hello(mut out: std.bytes.Bytes, metadata_len: u64, port: u16) {
     let size = if metadata_len > 0 { "13:metadata_sizei${metadata_len}e" } else { "" }
-    push_extended(mut out, 0, "d1:md11:ut_metadatai${OUR_METADATA}e6:ut_pexi${OUR_PEX}ee${size}1:pi${port}e4:reqqi${OUR_QUEUE}e1:v17:Bloodorrent 0.3.0e", b"")
+    let name = "Bloodorrent ${bloodorrent.api.VERSION}"
+    let ids = "12:ut_holepunchi${OUR_HOLEPUNCH}e11:ut_metadatai${OUR_METADATA}e6:ut_pexi${OUR_PEX}e"
+    push_extended(mut out, 0, "d1:md${ids}e${size}1:pi${port}e4:reqqi${OUR_QUEUE}e1:v${name.len()}:${name}e", b"")
 }
 
 /// What a peer said in its extension handshake.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Hello {
-    /// The number to use for metadata messages to this peer; 0 if it doesn't take them.
+    /// The number to use for each kind of message to this peer; 0 if it doesn't take them.
     metadata_id: u8 = 0
+    pex_id: u8 = 0
+    holepunch_id: u8 = 0
     metadata_len: u64 = 0
     /// How many requests the peer will queue.
     reqq: u64 = 250
+    /// Where it takes connections; 0 if it didn't say. Needed to tell others about a peer that called us.
+    port: u16 = 0
+    /// What it calls itself, fit to show.
+    client: str = ""
 }
 
 pub fn read_hello(d: [u8]) -> Hello fails { bloodorrent.bencode.Bad } {
     let hello = Hello {}
     if bloodorrent.bencode.find(d, 0, b"m")? is .Some(m) {
-        if bloodorrent.bencode.find(d, m, b"ut_metadata")? is .Some(at) { hello.metadata_id = bloodorrent.bencode.uint(d, at)?.to_u8() }
+        hello.metadata_id = message_id(d, m, b"ut_metadata")?
+        hello.pex_id = message_id(d, m, b"ut_pex")?
+        hello.holepunch_id = message_id(d, m, b"ut_holepunch")?
     }
     if bloodorrent.bencode.find(d, 0, b"metadata_size")? is .Some(at) { hello.metadata_len = bloodorrent.bencode.uint(d, at)? }
     if bloodorrent.bencode.find(d, 0, b"reqq")? is .Some(at) { hello.reqq = bloodorrent.bencode.uint(d, at)? }
+    if bloodorrent.bencode.find(d, 0, b"p")? is .Some(at) {
+        let port = bloodorrent.bencode.uint(d, at)?
+        if port < 65536 { hello.port = port.to_u16() }
+    }
+    if bloodorrent.bencode.find(d, 0, b"v")? is .Some(at) { hello.client = clean(bloodorrent.bencode.text(d, at)?) }
     hello
+}
+
+priv fn message_id(d: [u8], m: u64, name: [u8]) -> u8 fails { bloodorrent.bencode.Bad } {
+    let .Some(at) = bloodorrent.bencode.find(d, m, name)? else { return 0 }
+    let id = bloodorrent.bencode.uint(d, at)?
+    if id < 256 { id.to_u8() } else { 0 }
+}
+
+const MAX_CLIENT: u64 = 40
+
+/// A stranger's text without what could upset a terminal: control characters, and invisible ones
+/// that change the direction of what follows.
+priv fn clean(raw: [u8]) -> str {
+    let out = ""
+    let kept: u64 = 0
+    // Room for characters of 4 bytes, and for as many that are left out.
+    for c in std.text.from_utf8_lossy(raw[..std.num.min(raw.len(), MAX_CLIENT * 8)]).chars() {
+        if kept == MAX_CLIENT { break }
+        let n: u32 = c
+        if n < 32 || (n >= 127 && n < 160) || (n >= 0x200b && n <= 0x200f) || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2060 && n <= 0x206f) || n == 0xfeff { continue }
+        out.push_char(c)
+        kept += 1
+    }
+    out.trim()
 }
 
 pub fn push_metadata_request(mut out: std.bytes.Bytes, id: u8, part: u64) {
@@ -192,12 +297,105 @@ pub fn read_metadata(d: [u8]) -> Metadata fails { bloodorrent.bencode.Bad } {
     }
 }
 
+/// The most addresses of each kind to take from one message.
+const MAX_PEX: u64 = 500
+
 /// The addresses another peer knows about.
 pub fn read_pex(d: [u8]) -> Vec<std.sys.SocketAddr> fails { bloodorrent.bencode.Bad } {
     let found: Vec<std.sys.SocketAddr> = []
-    if bloodorrent.bencode.find(d, 0, b"added")? is .Some(at) { push_peers(mut found, bloodorrent.bencode.text(d, at)?) }
-    if bloodorrent.bencode.find(d, 0, b"added6")? is .Some(at) { push_peers6(mut found, bloodorrent.bencode.text(d, at)?) }
+    if bloodorrent.bencode.find(d, 0, b"added")? is .Some(at) { push_peers(mut found, first(bloodorrent.bencode.text(d, at)?, MAX_PEX * 6)) }
+    if bloodorrent.bencode.find(d, 0, b"added6")? is .Some(at) { push_peers6(mut found, first(bloodorrent.bencode.text(d, at)?, MAX_PEX * 18)) }
     found
+}
+
+priv fn first(d: [u8], most: u64) -> [u8] from { d } { d[..std.num.min(d.len(), most)] }
+
+/// Tells a peer whom else we got connected to and lost since the last time. At most 50 of each,
+/// except for the first message, and no more than one message a minute (BEP 11).
+pub fn push_pex(mut out: std.bytes.Bytes, id: u8, added: [std.sys.SocketAddr], dropped: [std.sys.SocketAddr]) {
+    let body = std.bytes.Bytes.new()
+    body.push_byte('d')
+    push_contacts(mut body, "added", added, true)
+    push_contacts(mut body, "dropped", dropped, false)
+    body.push_byte('e')
+    push_extended(mut out, id, "", body)
+}
+
+/// The IPv4 contacts under `key`, and the IPv6 ones under `key` and a 6. Some clients only take
+/// lists that come with flags, so there are flags, but none is set.
+priv fn push_contacts(mut out: std.bytes.Bytes, key: str, list: [std.sys.SocketAddr], flags: bool) {
+    for v6 in [false, true] {
+        let packed = std.bytes.Bytes.new()
+        for a in list {
+            let a = plain(a)
+            if a.is_v6() == v6 { push_address(mut packed, a) }
+        }
+        let name = if v6 { "${key}6" } else { key.clone() }
+        out.push_str("${name.len()}:${name}${packed.len()}:")
+        out.push_bytes(packed)
+        if !flags { continue }
+        let count = packed.len() / if v6 { 18 } else { 6 }
+        out.push_str("${name.len() + 2}:${name}.f${count}:")
+        for _ in 0..count { out.push_byte(0) }
+    }
+}
+
+/// An IPv4 address that a socket for both kinds gave as IPv6, as IPv4 again.
+priv fn plain(a: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let .V6 { ip, port, .. } = a else { return a }
+    let o = ip.octets()
+    if !same(o[0..12], b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff") { return a }
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(u32_at(o, 12).to_u32()), port)
+}
+
+priv fn push_address(mut out: std.bytes.Bytes, a: std.sys.SocketAddr) {
+    match a {
+        .V4 { ip, port } => { out.push_u32_be(ip.bits()); out.push_u16_be(port) }
+        .V6 { ip, port, .. } => { out.push_bytes(ip.octets()); out.push_u16_be(port) }
+    }
+}
+
+/// What a holepunch message is for (BEP 55), which gets two peers behind NATs connected.
+@derive(Copy, Eq, Show)
+pub enum Punch {
+    /// To a peer both sides are connected to: tell us and the peer at this address to connect to each other.
+    Rendezvous
+    /// From that peer: connect to this address over uTP, now.
+    Connect
+    /// It couldn't be done. See `NOT_CONNECTED` and the others.
+    Error(u32)
+}
+
+pub const NO_SUCH_PEER: u32 = 1
+pub const NOT_CONNECTED: u32 = 2
+pub const NO_SUPPORT: u32 = 3
+pub const NO_SELF: u32 = 4
+
+pub fn push_holepunch(mut out: std.bytes.Bytes, id: u8, kind: Punch, addr: std.sys.SocketAddr) {
+    let a = plain(addr)
+    let (number, trouble): (u8, u32) = match kind { .Rendezvous => (0, 0), .Connect => (1, 0), .Error(e) => (2, e) }
+    let body = std.bytes.Bytes.new()
+    body.push_byte(number)
+    body.push_byte(if a.is_v6() { 1 } else { 0 })
+    push_address(mut body, a)
+    body.push_u32_be(trouble)
+    push_extended(mut out, id, "", body)
+}
+
+pub fn read_holepunch(d: [u8]) -> (Punch, std.sys.SocketAddr) fails { Broken } {
+    need(d.len() >= 8 && d[1] <= 1)?
+    let end: u64 = if d[1] == 0 { 8 } else { 20 }
+    need(d.len() >= end)?
+    let found: Vec<std.sys.SocketAddr> = []
+    if d[1] == 0 { push_peers(mut found, d[2..end]) } else { push_peers6(mut found, d[2..end]) }
+    need(found.len() == 1)?
+    let kind: Punch = match d[0] {
+        0 => .Rendezvous
+        1 => .Connect
+        2 => .Error(if d.len() >= end + 4 { u32_at(d, end).to_u32() } else { 0 })
+        _ => fail Broken {}
+    }
+    (kind, found[0])
 }
 
 /// Compact IPv4 peers: 4 address bytes and 2 port bytes each.
@@ -224,9 +422,11 @@ priv fn port_at(d: [u8], at: u64) -> u16 { ((d[at].to_u64() << 8) | d[at + 1].to
 
 test "the handshake reads back" {
     let out = std.bytes.Bytes.new()
-    push_handshake(mut out, b"aaaaaaaaaaaaaaaaaaaa", b"-BL0001-bbbbbbbbbbbb")
+    push_handshake(mut out, b"aaaaaaaaaaaaaaaaaaaa", b"-BL0001-bbbbbbbbbbbb", false)
     assert out.len() == HANDSHAKE
-    assert read_handshake(out, b"aaaaaaaaaaaaaaaaaaaa")?
+    assert read_handshake(out, b"aaaaaaaaaaaaaaaaaaaa")? == Offers { extended: true, fast: true, v2: false }
+    push_handshake(mut out, b"aaaaaaaaaaaaaaaaaaaa", b"-BL0001-bbbbbbbbbbbb", true)
+    assert read_handshake(out.view_range(HANDSHAKE, 2 * HANDSHAKE), b"aaaaaaaaaaaaaaaaaaaa")?.v2
     assert (try read_handshake(out, b"cccccccccccccccccccc")).is_err()
 }
 
@@ -248,6 +448,55 @@ test "messages read back, and wait until they're whole" {
     for cut in 0..9 { assert next(out.view_range(0, cut), 0)? is .None }
 }
 
+test "messages of the fast extension and about hashes read back" {
+    let out = std.bytes.Bytes.new()
+    let b = Block { piece: 7, begin: 16384, len: 16384 }
+    let r = HashRange { root: std.crypto.sha256(b"x"), base: 4, index: 1024, len: 512, proofs: 11 }
+    push_have_all(mut out)
+    push_have_none(mut out)
+    push_reject(mut out, b)
+    out.push_bytes(b"\x00\x00\x00\x05\x0d\x00\x00\x00\x02\x00\x00\x00\x05\x11\x00\x00\x00\x03")
+    push_hash_request(mut out, r)
+    push_hashes_head(mut out, r, 2)
+    let hashes = out.len()
+    out.push_bytes(std.crypto.sha256(b"1"))
+    out.push_bytes(std.crypto.sha256(b"2"))
+    push_hash_reject(mut out, r)
+    let at: u64 = 0
+    for expected in [Msg.HaveAll, .HaveNone, .Reject(b), .Suggest(2), .AllowedFast(3)] {
+        let .Some((msg, end)) = next(out, at)? else { fail Broken {} }
+        assert msg == expected
+        at = end
+    }
+    let .Some((.HashRequest { from }, a)) = next(out, at)? else { fail Broken {} }
+    assert read_range(out, from) == r
+    let .Some((.Hashes { from: start, to }, c)) = next(out, a)? else { fail Broken {} }
+    assert read_range(out, start) == r && start + HASH_RANGE == hashes && to == hashes + 64
+    let .Some((.HashReject { from: last }, e)) = next(out, c)? else { fail Broken {} }
+    assert read_range(out, last) == r && e == out.len()
+}
+
+test "refuses messages of the wrong length" {
+    let kinds: [(u8, u32); 7] = [(13, 4), (14, 0), (15, 0), (16, 12), (17, 4), (21, 48), (23, 48)]
+    for (id, len) in kinds {
+        for size in 0u32..60 {
+            let out = std.bytes.Bytes.new()
+            out.push_u32_be(size + 1)
+            out.push_byte(id)
+            for _ in 0..size { out.push_byte(1) }
+            assert (try next(out, 0)).is_ok() == (size == len)
+        }
+    }
+    // Hashes with a torn one at the end, or none at all.
+    for size in [47u32, 48, 79, 81] {
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(size + 1)
+        out.push_byte(22)
+        for _ in 0..size { out.push_byte(1) }
+        assert (try next(out, 0)).is_err()
+    }
+}
+
 test "refuses oversized and malformed messages" {
     assert (try next(b"\xff\xff\xff\xff\x07", 0)).is_err()
     assert (try next(b"\x00\x00\x00\x02\x04\x00", 0)).is_err()
@@ -258,7 +507,10 @@ test "extension messages read back" {
     let out = std.bytes.Bytes.new()
     push_hello(mut out, 40000, 6881)
     let hello = read_hello(out.view_range(6, out.len()))?
-    assert hello.metadata_id == OUR_METADATA && hello.metadata_len == 40000 && hello.reqq == OUR_QUEUE
+    assert hello == Hello {
+        metadata_id: OUR_METADATA, pex_id: OUR_PEX, holepunch_id: OUR_HOLEPUNCH, metadata_len: 40000, reqq: OUR_QUEUE,
+        port: 6881, client: "Bloodorrent ${bloodorrent.api.VERSION}",
+    }
     out.clear()
     push_metadata_part(mut out, 3, 2, 40000, b"data")
     let body = out.view_range(6, out.len())
@@ -266,4 +518,71 @@ test "extension messages read back" {
     assert m.kind == 1 && m.part == 2 && same(body[m.data..], b"data")
     let pex = read_pex(b"d5:added12:\x0a\x00\x00\x01\x1a\xe1\x0a\x00\x00\x02\x00\x00e")?
     assert pex.len() == 1 && pex[0].text() == "10.0.0.1:6881"
+}
+
+test "a peer's name can't upset the terminal, and odd numbers are ignored" {
+    let h = read_hello(b"d1:md6:ut_pexi258e11:ut_metadatai0ee1:pi70000e1:v25:\x1b[31mqB\xc2\x9b\xe2\x80\xae \xc3\xa9\xff\x00\x07\r\n5.1  e")?
+    assert h.client == "[31mqB \u{e9}\u{fffd}5.1" && h.pex_id == 0 && h.port == 0
+    let long = "d1:v400:${"\u{e9}\u{7}".repeat(100)}${"x".repeat(100)}e"
+    assert read_hello(long)?.client == "\u{e9}".repeat(40)
+}
+
+test "peer lists we send read back" {
+    let mapped = std.sys.SocketAddr.parse("[::ffff:10.0.0.3]:3")?
+    let added = [std.sys.SocketAddr.parse("10.0.0.1:6881")?, std.sys.SocketAddr.parse("[2001:db8::1]:2")?, mapped]
+    let out = std.bytes.Bytes.new()
+    push_pex(mut out, 9, added, [std.sys.SocketAddr.parse("10.0.0.9:9")?])
+    let .Some((.Extended { id, from, to }, _)) = next(out, 0)? else { fail Broken {} }
+    let body = out.view_range(from, to)
+    assert id == 9 && bloodorrent.bencode.skip(body, 0)? == body.len()
+    let list = ""
+    for a in read_pex(body)? { list.push("${a.text()} ") }
+    assert list == "10.0.0.1:6881 10.0.0.3:3 [2001:db8::1]:2 "
+    assert bloodorrent.bencode.text(body, bloodorrent.bencode.need(body, 0, b"added.f")?)?.len() == 2
+    assert bloodorrent.bencode.text(body, bloodorrent.bencode.need(body, 0, b"dropped")?)?.len() == 6
+}
+
+test "holepunch messages read back" {
+    for (kind, text) in [(Punch.Rendezvous, "10.0.0.1:6881"), (.Connect, "[2001:db8::1]:2"), (.Error(NO_SELF), "10.0.0.1:1")] {
+        let addr = std.sys.SocketAddr.parse(text)?
+        let out = std.bytes.Bytes.new()
+        push_holepunch(mut out, 4, kind, addr)
+        let body = out.view_range(6, out.len())
+        let (got, whom) = read_holepunch(body)?
+        assert got == kind && whom == addr
+        // The error number may be missing, nothing else.
+        for cut in 0..body.len() - 4 { assert (try read_holepunch(body[..cut])).is_err() }
+        assert (try read_holepunch(body[..body.len() - 4])).is_ok()
+    }
+    assert (try read_holepunch(b"\x03\x00\x0a\x00\x00\x01\x00\x01")).is_err()
+    assert (try read_holepunch(b"\x00\x02\x0a\x00\x00\x01\x00\x01")).is_err()
+    assert (try read_holepunch(b"\x00\x00\x0a\x00\x00\x01\x00\x00")).is_err()
+}
+
+test "rubbish never does worse than fail" {
+    let rng = std.rand.seeded(5)
+    let sample = std.bytes.Bytes.new()
+    push_hello(mut sample, 40000, 6881)
+    push_pex(mut sample, 0, [std.sys.SocketAddr.localhost(5)], [])
+    push_holepunch(mut sample, 0, .Error(3), std.sys.SocketAddr.localhost(5))
+    push_metadata_part(mut sample, 0, 2, 40000, b"data")
+    push_hash_request(mut sample, HashRange { root: [7; 32], base: 1, index: 2, len: 3, proofs: 4 })
+    for _ in 0..20000 {
+        let d = sample.view_of().to_vec()
+        for _ in 0..3 { d[rng.below(d.len())] = rng.below(256).to_u8() }
+        d.truncate(rng.below(d.len()) + 1)
+        let at: u64 = 0
+        loop {
+            let found = (try next(d, at)).ok() ?? .None
+            let .Some((msg, end)) = found else { break }
+            at = end
+            if msg is .HashRequest { from } { let _ = read_range(d, from) }
+            let .Extended { from, to, .. } = msg else { continue }
+            let body = d.view_of()[from..to]
+            if (try read_hello(body)).ok() is .Some(h) { assert h.client.len() <= 4 * MAX_CLIENT }
+            let _ = (try read_pex(body)).ok()
+            let _ = (try read_holepunch(body)).ok()
+            if (try read_metadata(body)).ok() is .Some(m) { assert m.data <= body.len() }
+        }
+    }
 }

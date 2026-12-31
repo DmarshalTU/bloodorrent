@@ -1,0 +1,201 @@
+/// Finds peers on the local network without trackers (BEP 14): clients tell a multicast group
+/// which torrents they have.
+namespace bloodorrent.lan
+
+pub bundle Access = { Winsock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks }
+
+/// Winsock's own `bind`, as the library's turns address sharing off.
+pub shareable extern service Winsock {
+    @target(os: "windows")
+    fn bind(socket: u64, addr: std.os.SockAddrIn, len: i32) -> i32 = "bind"
+}
+
+/// Someone who announced our torrent.
+@derive(Eq)
+struct Found {
+    addr: std.sys.SocketAddr
+    /// The same on every network it announces to. Can be empty.
+    cookie: str
+}
+
+const GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([239, 192, 152, 143])
+const PORT: u16 = 6771
+const SECOND: u64 = 1_000_000_000
+const ANNOUNCE_EVERY: u64 = 300 * SECOND
+/// The second announcement comes sooner, as the first can get lost.
+const ANNOUNCE_AGAIN: u64 = 60 * SECOND
+const MAX_MESSAGE: u64 = 1400
+/// Peers taken between two announcements. Each counts once, however often it announces.
+const MAX_FOUND: u64 = 100
+/// Messages read before looking at the clock again.
+const AT_ONCE: u64 = 100
+/// Networks used, at most.
+const MAX_NETWORKS: u64 = 32
+/// Linux has a number of its own for this option.
+const IP_MULTICAST_IF: i32 = if std.os.target() is .Linux { 32 } else { 9 }
+
+/// Tells the local network about the torrent, and sends the peers that have it too to `news`,
+/// until the scope is cancelled. `port` is where we take connections, or 0 if we don't: then we
+/// only listen.
+pub fn follow(info_hash: [u8; 20], port: u16, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { Access } {
+    let trouble = try { search(info_hash, port, news, waker)?; "" } catch {
+        std.sys.IoError { kind, .. } => kind.message()
+        std.os.Errno { code } => (std.os.Errno { code }).message()
+        std.tasks.Cancelled {} => ""
+    }
+    if !trouble.is_empty() { tell(news, waker, .State { name: "local network", state: trouble.clone(), bad: false }) }
+}
+
+priv fn tell(news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker, move what: bloodorrent.swarm.News) {
+    let _ = news.try_send(move what)
+    waker.wake()
+}
+
+priv fn search(info_hash: [u8; 20], port: u16, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { Access } fails { std.sys.IoError, std.os.Errno, std.tasks.Cancelled } {
+    let hash = std.enc.hex_str_in(info_hash, .Upper)
+    let cookie = std.enc.hex_str(std.sys.Random.bytes(8)?)
+    let ours = message(hash, port, cookie)
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    share_port(fd)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, .of(.Readable))?
+    let found: Vec<Found> = []
+    let packet = std.bytes.Bytes.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    let next = std.sys.Clock.now()
+    let pause = ANNOUNCE_AGAIN
+    loop {
+        std.tasks.sleep(std.time.seconds(0))?
+        let now = std.sys.Clock.now()
+        if now >= next {
+            found.clear()
+            announce(fd, if port == 0 { "" } else { ours })
+            next = now + pause
+            pause = ANNOUNCE_EVERY
+        }
+        // Being cancelled ends the wait too.
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(next - now))?
+        for _ in 0..AT_ONCE {
+            packet.clear()
+            let from = try { std.sys.Net.recv_from(fd, mut packet, MAX_MESSAGE)?.addr } catch { std.sys.IoError { .. } => break }
+            let f = read(packet, from, hash) ?? continue
+            if f.cookie == cookie || !is_new(found, f) { continue }
+            tell(news, waker, .Waiting(f.addr))
+            found.push(f)
+        }
+    }
+}
+
+/// Binds to the port that every client on this machine listens on.
+priv fn share_port(fd: std.os.Fd) needs { Winsock, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+    let addr = std.sys.SocketAddr.unspecified(PORT)
+    if std.os.target() is .Windows {
+        let (raw, len) = std.os.sockaddr_encode(addr)
+        let done = std.os.with_win32_socket(fd.borrow()) { s => Winsock.bind(s, raw, len.to_i32()) }
+        if done != .Some(0) { fail std.os.Errno { code: std.os.EADDRINUSE } }
+        return
+    }
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+    std.sys.Net.bind(fd, addr)?
+}
+
+/// Joins the group on every local network, as new ones can have come up, and sends `text` there.
+/// One that can't be used is passed over.
+priv fn announce(fd: std.os.Fd, text: str) needs { std.sys.Net, std.os.Libc } {
+    let networks = (try std.sys.Net.local_addrs()).ok() ?? return
+    networks.truncate(MAX_NETWORKS)
+    for ip in networks {
+        // This fails where we've joined already.
+        let _ = try std.sys.Net.join_multicast_v4(fd, GROUP, ip)
+        if !text.is_empty() { let _ = send_from(fd, ip, std.sys.SocketAddr.v4(GROUP, PORT), text) }
+    }
+}
+
+/// Sends a datagram to a multicast group on the network where our address is `ip`. False if it
+/// can't be sent.
+pub fn send_from(fd: std.os.Fd, ip: std.sys.Ipv4Addr, group: std.sys.SocketAddr, text: [u8]) -> bool needs { std.sys.Net, std.os.Libc } {
+    try {
+        std.os.set_option(fd, 0, IP_MULTICAST_IF, std.os.htonl(ip.bits()).cast_signed())?
+        std.sys.Net.send_to(fd, group, text)? > 0
+    } catch { std.sys.IoError { .. } | std.os.Errno { .. } => false }
+}
+
+priv fn message(hash: str, port: u16, cookie: str) -> str {
+    "BT-SEARCH * HTTP/1.1\r\nHost: 239.192.152.143:$PORT\r\nPort: $port\r\nInfohash: $hash\r\ncookie: $cookie\r\n\r\n\r\n"
+}
+
+/// The sender of an announcement, if it's about the torrent `hash`.
+priv fn read(d: [u8], from: std.sys.SocketAddr, hash: str) -> Option<Found> {
+    if !d.starts_with(b"BT-SEARCH * HTTP/1.") { return .None }
+    let port = (std.num.parse_u64(std.text.from_utf8_lossy(header(d, "port", mut 0)?))) ?? 0
+    if port == 0 || port > 65535 { return .None }
+    let at: u64 = 0
+    // One message can name several torrents.
+    loop {
+        let h = header(d, "infohash", mut at)?
+        if h.eq_ignore_ascii_case(0, h.len(), hash) { break }
+    }
+    let cookie = header(d, "cookie", mut 0) ?? b""
+    .Some(Found { addr: from.with_port(port.to_u16()), cookie: std.text.from_utf8_lossy(cookie) })
+}
+
+/// The value of the first header `name` from offset `at` on, which moves past it.
+pub fn header(d: [u8], name: str, mut at: u64) -> Option<[u8]> from { d } {
+    while at < d.len() {
+        let start = at
+        let end = std.bytes.next_line(d, mut at)
+        let colon = std.bytes.find_byte(d, start, end, ':')
+        if colon < end && std.bytes.eq_ignore_ascii_case(d, start, colon, name) {
+            return .Some(std.bytes.trim_ascii(d[colon + 1..end]))
+        }
+    }
+    .None
+}
+
+/// Whether `f` isn't known yet. A client on several of our networks announces on each of them, but
+/// one of its addresses is enough.
+priv fn is_new(found: Vec<Found>, f: Found) -> bool {
+    if found.len() >= MAX_FOUND { return false }
+    for k in found {
+        if k.addr == f.addr || (!f.cookie.is_empty() && k.cookie == f.cookie && k.addr.port() == f.addr.port()) { return false }
+    }
+    true
+}
+
+priv fn someone(last: u8) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, last]), 6771) }
+
+test "announcements name a peer" {
+    let hash = "0123456789ABCDEF0123456789ABCDEF01234567"
+    let f = read(message(hash, 6881, "c1"), someone(2), hash) ?? fail std.NotFound {}
+    assert f.addr.text() == "10.0.0.2:6881" && f.cookie == "c1"
+    let several = "BT-SEARCH * HTTP/1.1\nPORT:80\nInfohash: FFFF\nInfohash:  ${hash.lower()} \n\n"
+    let g = read(several, someone(2), hash) ?? fail std.NotFound {}
+    assert g.addr.port() == 80 && g.cookie.is_empty()
+}
+
+test "what isn't an announcement of our torrent is dropped" {
+    let hash = "0123456789ABCDEF0123456789ABCDEF01234567"
+    let good = message(hash, 6881, "c1")
+    assert read(good, someone(2), "1123456789ABCDEF0123456789ABCDEF01234567") is .None
+    let bad: Vec<str> = [
+        "", "BT-SEARCH", good.replace("BT-SEARCH", "M-SEARCH"), good.replace("6881", "0"), good.replace("6881", "65536"),
+        good.replace("6881", "99999999999999999999999"), good.replace("Port: 6881", ""), good.replace("Infohash", "Hash"), good.replace(":", ""),
+    ]
+    for b in bad { assert read(b, someone(2), hash) is .None }
+    // Cut off or damaged anywhere, it mustn't trap.
+    for n in 0..good.len() { let _ = read(good[..n], someone(2), hash) }
+    assert read(b"BT-SEARCH * HTTP/1.1\r\nPort: \xff\xfe\r\nInfohash: \xff\r\n", someone(2), hash) is .None
+}
+
+test "a peer counts once, whichever way it's heard" {
+    let found: Vec<Found> = [Found { addr: someone(2), cookie: "a" }]
+    assert !is_new(found, Found { addr: someone(2), cookie: "b" })
+    assert !is_new(found, Found { addr: someone(3), cookie: "a" })
+    assert is_new(found, Found { addr: someone(3), cookie: "b" }) && is_new(found, Found { addr: someone(3), cookie: "" })
+    for i in 0..MAX_FOUND { found.push(Found { addr: someone(9).with_port((i + 1).to_u16()), cookie: "" }) }
+    assert !is_new(found, Found { addr: someone(4), cookie: "" })
+}

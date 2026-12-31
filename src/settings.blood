@@ -1,0 +1,205 @@
+/// The settings file, `~/.config/bloodorrent/settings.toml`. Options on the command line come first.
+namespace bloodorrent.settings
+
+/// How to treat encrypted connections.
+@derive(Copy, Eq, Show)
+pub enum Encryption {
+    /// Take both, and try encrypted when plain fails.
+    Allow
+    /// Refuse everything that isn't encrypted.
+    Require
+    Off
+}
+
+@derive(Eq, Show)
+pub struct Settings {
+    /// Where downloads go. Empty means the current folder.
+    dir: str = ""
+    /// Where they move once they're complete, if anywhere.
+    done_dir: str = ""
+    /// A folder to look for `.torrent` files in.
+    watch: str = ""
+    port: u16 = 6881
+    max_peers: u64 = 200
+    /// How many torrents run at once; the rest wait for their turn.
+    max_active: u64 = 12
+    /// Bytes a second; 0 is no limit.
+    down: Option<u64> = .None
+    up: Option<u64> = .None
+    seed: bool = false
+    /// Stop seeding once this many times the size has been sent; 0 is never.
+    ratio: f64 = 0.0
+    /// Stop seeding after this many seconds; 0 is never.
+    seed_time: u64 = 0
+    dht: bool = true
+    lan: bool = true
+    utp: bool = true
+    open_ports: bool = true
+    encryption: Encryption = .Allow
+    notify: bool = true
+    /// A command line to run for each finished torrent.
+    on_done: str = ""
+    mouse: bool = true
+    /// Where the background engine can be reached. Beyond this computer only if it's changed.
+    remote: str = "127.0.0.1:6880"
+}
+
+/// Why the file can't be used.
+@derive(Eq, Show)
+pub struct Wrong { why: str }
+
+pub fn path() -> str needs { std.sys.Env } { std.path.join(std.sys.config_dir() ?? ".", "bloodorrent/settings.toml") }
+
+/// Reads the file at `path`. Without one, everything is as usual.
+pub fn load(path: str) -> Settings needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Wrong } {
+    if !std.sys.Fs.exists(path)? { return Settings {} }
+    try { parse(std.sys.Fs.read_text(path)?)? } catch {
+        Wrong { why } => fail Wrong { why: "$path: $why" }
+        std.Malformed { .. } => fail Wrong { why: "$path isn't text" }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+pub fn parse(text: str) -> Settings needs { std.sys.Env } fails { Wrong } {
+    let s = Settings {}
+    let doc = try { toml.parse(text)? } catch { toml.Error { line, msg, .. } => fail Wrong { why: "line $line: $msg" } }
+    let .Table { entries } = doc else { return s }
+    for e in entries {
+        let (key, v) = (e.key.clone(), e.value.clone())
+        match key {
+            "dir" => s.dir = folder(key, v)?
+            "done_dir" => s.done_dir = folder(key, v)?
+            "watch" => s.watch = folder(key, v)?
+            "port" => s.port = number(key, v, 1, 65535)?.to_u16()
+            "max_peers" => s.max_peers = number(key, v, 1, 10_000)?
+            "max_active" => s.max_active = number(key, v, 1, 100)?
+            "down" => s.down = .Some(speed(key, v)?)
+            "up" => s.up = .Some(speed(key, v)?)
+            "seed" => s.seed = yes(key, v)?
+            "ratio" => s.ratio = ratio(plain(key, v)?) ?? fail Wrong { why: "$key has to be a number such as 2.0" }
+            "seed_time" => s.seed_time = duration(plain(key, v)?) ?? fail Wrong { why: "$key has to be a time such as \"90m\", \"24h\" or \"7d\"" }
+            "dht" => s.dht = yes(key, v)?
+            "lan" => s.lan = yes(key, v)?
+            "utp" => s.utp = yes(key, v)?
+            "open_ports" => s.open_ports = yes(key, v)?
+            "encryption" => s.encryption = encryption(plain(key, v)?) ?? fail Wrong { why: "$key has to be \"allow\", \"require\" or \"off\"" }
+            "notify" => s.notify = yes(key, v)?
+            "on_done" => s.on_done = string(key, v)?
+            "mouse" => s.mouse = yes(key, v)?
+            "remote" => s.remote = string(key, v)?
+            _ => fail Wrong { why: "there's no setting \"$key\"" }
+        }
+    }
+    s
+}
+
+priv fn string(key: str, v: toml.Value) -> str fails { Wrong } {
+    match v { .Str { v: t } => t.clone(), _ => fail Wrong { why: "$key has to be text in quotes" } }
+}
+
+priv fn yes(key: str, v: toml.Value) -> bool fails { Wrong } {
+    match v { .Bool { v: b } => b, _ => fail Wrong { why: "$key has to be true or false" } }
+}
+
+priv fn number(key: str, v: toml.Value, least: i64, most: i64) -> u64 fails { Wrong } {
+    match v {
+        .Int { v: n } if n >= least && n <= most => n.to_u64()
+        _ => fail Wrong { why: "$key has to be a number from $least to $most" }
+    }
+}
+
+/// Text or a number, as text.
+priv fn plain(key: str, v: toml.Value) -> str fails { Wrong } {
+    match v {
+        .Str { v: t } => t.clone()
+        .Int { v: n } => "$n"
+        .Float { v: n } => "$n"
+        _ => fail Wrong { why: "$key can't be used" }
+    }
+}
+
+priv fn speed(key: str, v: toml.Value) -> u64 fails { Wrong } {
+    bloodorrent.limiter.parse(plain(key, v)?) ?? fail Wrong { why: "$key has to be a speed such as \"500K\" or \"2M\"" }
+}
+
+/// An absolute path. `~` is the user's own folder.
+priv fn folder(key: str, v: toml.Value) -> str needs { std.sys.Env } fails { Wrong } {
+    let text = string(key, v)?
+    if text == "~" || text.starts_with("~/") {
+        let home = std.sys.home_dir() ?? fail Wrong { why: "$key: there's no home folder" }
+        if text.len() < 3 { return home }
+        let rest = text[2..].clone()
+        return std.path.join(home, rest)
+    }
+    if !text.is_empty() && !std.path.is_abs_in(std.path.host_flavor(), text) { fail Wrong { why: "$key has to start with / or ~" } }
+    text
+}
+
+pub fn encryption(text: str) -> Option<Encryption> {
+    match text { "allow" => .Some(.Allow), "require" => .Some(.Require), "off" => .Some(.Off), _ => .None }
+}
+
+pub fn ratio(text: str) -> Option<f64> {
+    let n = std.num.parse_f64(text.trim()) ?? return .None
+    if n >= 0.0 && n < 1_000_000.0 { .Some(n) } else { .None }
+}
+
+/// Reads a time such as `90m`, `24h` or `7d` in seconds. `0` is allowed without a unit.
+pub fn duration(text: str) -> Option<u64> {
+    let t = text.trim().lower()
+    if t == "0" { return .Some(0) }
+    let unit: f64 = if t.ends_with("s") { 1.0 } else if t.ends_with("m") { 60.0 } else if t.ends_with("h") { 3600.0 } else if t.ends_with("d") { 86400.0 } else { return .None }
+    let n = std.num.parse_f64(t[..t.len() - 1].trim()) ?? return .None
+    if n >= 0.0 && n < 100_000.0 { .Some((n * unit).to_u64()) } else { .None }
+}
+
+/// What a new settings file starts with.
+pub const EXAMPLE: str = r#"# Settings of bloodorrent. Options on the command line come first.
+# Remove the # in front of a line to change what it says.
+
+# dir = "~/Downloads"          # where downloads go
+# done_dir = "~/Films"         # where they move once they're complete
+# watch = "~/Torrents"         # add the .torrent files that appear here
+
+# down = "2M"                  # speed limits, per second
+# up = "500K"
+# seed = true                  # keep uploading once a download is complete ...
+# ratio = 2.0                  # ... until twice its size has been sent
+# seed_time = "24h"            # ... or for this long
+
+# port = 6881                  # each running torrent takes the next free port from here
+# max_peers = 200              # for each torrent
+# max_active = 12              # torrents that run at once
+# encryption = "allow"         # or "require", or "off"
+# open_ports = true            # ask the router to let others connect to us
+# dht = true                   # find peers without trackers
+# lan = true                   # find peers on the local network
+# utp = true                   # also connect over UDP
+
+# notify = true                # show a notification when a download is complete
+# on_done = "echo $TORRENT_NAME is in $TORRENT_DIR >> ~/done.txt"
+# mouse = true
+# remote = "127.0.0.1:6880"    # where a browser can reach the background engine. "0.0.0.0:6880" lets other devices in
+"#
+
+test "settings are read, and mistakes are explained" {
+    provide { std.sys.Host } {
+        let s = parse("dir = \"/d\"\ndown = \"2M\"\nup = 500\nratio = 1.5\nseed_time = \"1.5h\"\nencryption = \"require\"\ndht = false\n")?
+        assert s == Settings { dir: "/d", down: .Some(2097152), up: .Some(500), ratio: 1.5, seed_time: 5400, encryption: .Require, dht: false }
+        assert parse("")? == Settings {}
+        let bad: Vec<(str, str)> = [("prot = 1", "no setting"), ("port = 0", "from 1 to"), ("dht = 1", "true or false"), ("dir = \"x\"", "start with"), ("down = \"fast\"", "a speed"), ("x =", "line 1")]
+        for (text, hint) in bad {
+            let why = try { let _ = parse(text)?; "" } catch { Wrong { why } => why }
+            assert why.contains(hint)
+        }
+    }
+}
+
+test "every line of the example is a setting" {
+    provide { std.sys.Host } {
+        let text = ""
+        for line in EXAMPLE.lines() { if line.contains(" = ") { text.push("${line[2..]}\n") } }
+        let s = parse(text)?
+        assert s.ratio == 2.0 && s.max_active == 12 && s.on_done.starts_with("echo $$TORRENT_NAME")
+    }
+}

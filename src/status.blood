@@ -4,12 +4,13 @@ namespace bloodorrent.status
 /// What the progress line shows. Rates are bytes per second.
 @derive(Copy)
 pub struct Status {
-    total: u64
-    left: u64
-    down_rate: u64
-    up_rate: u64
-    uploaded: u64
-    peers: u64
+    total: u64 = 0
+    left: u64 = 0
+    down_rate: u64 = 0
+    up_rate: u64 = 0
+    downloaded: u64 = 0
+    uploaded: u64 = 0
+    peers: u64 = 0
 }
 
 pub fn bytes(n: u64) -> str {

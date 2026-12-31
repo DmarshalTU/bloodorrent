@@ -89,9 +89,28 @@ jobs:
         with: { name: macos-x64 }
       - run: chmod +x bloodorrent && python bench/try.py bloodorrent
 
+  features:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
+      - uses: actions/download-artifact@v5
+        with: { name: linux-x64 }
+      - run: pip install libtorrent
+      # Without a network of its own, so that nothing leaves the machine.
+      - run: |
+          chmod +x bloodorrent
+          sudo unshare -mn "$(which python)" bench/features.py bloodorrent 2>&1 | tee features.txt && exit "${PIPESTATUS[0]}" || code=$?
+          echo "::error::$(grep -v '^ok' features.txt | tail -20 | cut -c1-600 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          exit "$code"
+        shell: bash
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, macos-x64]
+    needs: [build, macos-x64, features]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

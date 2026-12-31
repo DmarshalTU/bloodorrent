@@ -1,0 +1,763 @@
+/// Asks the router to let others connect to us, over UPnP or NAT-PMP (RFC 6886). Every answer
+/// comes from the network, so nothing in it is trusted.
+namespace bloodorrent.ports
+
+pub bundle Access = { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks }
+
+/// The ports that should be open, and how that's going. Shared by those who want them and `serve`,
+/// which opens them.
+pub struct Board {
+    priv wanted: Vec<Want>
+    /// `wanted` is news to `serve`.
+    priv changed: bool
+    priv state: str
+    priv address: Option<std.sys.Ipv4Addr>
+}
+
+@derive(Copy)
+struct Want {
+    tcp: bool
+    port: u16
+    /// How many asked for it.
+    users: u64
+}
+
+/// How a port was opened.
+@derive(Copy, Eq)
+enum Way { None, Upnp, NatPmp }
+
+struct Mapping {
+    tcp: bool
+    port: u16
+    /// Set before asking, as an answer that got lost can still have opened the port.
+    way: Way
+    /// When to ask again: before it's closed, or to see if it works by then.
+    due: u64
+    /// Why it isn't open, if the router said so.
+    trouble: str
+}
+
+/// Where to send UPnP requests.
+struct Control {
+    url: str
+    service: str
+    /// Our address on the router's network.
+    us: std.sys.Ipv4Addr
+}
+
+/// What the router offers.
+struct Router {
+    upnp: Option<Control>
+    nat_pmp: Option<std.sys.Ipv4Addr>
+    /// It only opens ports for good.
+    forever: bool
+    /// Our address on the internet, as far as the router knows.
+    address: Option<std.sys.Ipv4Addr>
+}
+
+struct Keeper {
+    networks: Vec<std.sys.Ipv4Addr>
+    router: Router
+    /// When to look for a router, if there's none.
+    look: u64
+    mappings: Vec<Mapping>
+}
+
+/// The router said no.
+@derive(Eq, Show)
+struct Refused { code: u64, why: str }
+/// The router didn't answer.
+@derive(Copy, Eq, Show)
+struct Silent {}
+
+/// What to search for: the services that open ports, and then the devices that have them.
+const TARGETS: [str; 5] = [
+    "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANIPConnection:2", "urn:schemas-upnp-org:service:WANPPPConnection:1",
+    "urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+]
+const SERVICES: u64 = 3
+const SSDP: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([239, 255, 255, 250]), 1900)
+const NAT_PMP_PORT: u16 = 5351
+const SECOND: u64 = 1_000_000_000
+/// Seconds a port stays open if we don't ask again. Not long, as a crash leaves it open.
+const LEASE: u64 = 3600
+/// How long routers get to answer a search.
+const LOOK_FOR: u64 = 3 * SECOND
+/// How long to wait after finding no router, or being refused.
+const TRY_AGAIN: u64 = 300 * SECOND
+/// How long to wait after the router stopped answering.
+const TRY_SOON: u64 = 30 * SECOND
+/// How often to see if we're on another network.
+const CHECK_NETWORKS: u64 = 30 * SECOND
+const ANSWER_TIMEOUT_MS: u64 = 3000
+/// All the time there is for closing the ports when the program ends.
+const LEAVE_MS: u64 = 1500
+const MAX_NETWORKS: u64 = 16
+/// Descriptions fetched in one search, and services tried in each.
+const MAX_ROUTERS: u64 = 8
+const MAX_SERVICES: u64 = 4
+const MAX_REPLY: u64 = 262_144
+/// UPnP's error for a router that only opens ports for good, and for a port that's taken.
+const ONLY_FOREVER: u64 = 725
+const TAKEN: u64 = 718
+
+pub fn new() -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { wanted: [], changed: false, state: "", address: .None }) }
+
+pub fn release(move p: std.sync.Mutex<Board>) { let _ = std.sync.Mutex.into_inner(move p) }
+
+/// Asks for a port, for TCP or else UDP. Returns at once. Each `open` needs its own `close`.
+pub fn open(p: std.sync.Mutex<Board>, tcp: bool, port: u16) {
+    if port == 0 { return }
+    p.with { mut b =>
+        b.changed = true
+        for w in mut b.wanted {
+            if w.tcp == tcp && w.port == port { w.users += 1; return }
+        }
+        b.wanted.push(Want { tcp, port, users: 1 })
+    }
+}
+
+/// The port isn't needed any more. It's closed when nobody else needs it.
+pub fn close(p: std.sync.Mutex<Board>, tcp: bool, port: u16) {
+    p.with { mut b =>
+        b.changed = true
+        for w in mut b.wanted {
+            if w.tcp == tcp && w.port == port { w.users -= 1 }
+        }
+        b.wanted.retain { w => w.users > 0 }
+    }
+}
+
+/// How it's going, for people. Empty when no ports are wanted.
+pub fn state(p: std.sync.Mutex<Board>) -> str { p.with { mut b => b.state.clone() } }
+
+/// Our address on the internet, if the router told us.
+pub fn address(p: std.sync.Mutex<Board>) -> Option<std.sys.Ipv4Addr> { p.with { mut b => b.address } }
+
+priv fn show(p: std.sync.Mutex<Board>, move state: str, address: Option<std.sys.Ipv4Addr>) {
+    p.with { mut b =>
+        b.state = state
+        b.address = address
+    }
+}
+
+/// Keeps the wanted ports open until the scope is cancelled, and closes them then.
+pub fn serve(p: std.sync.Mutex<Board>) needs { Access } {
+    let k = Keeper { networks: [], router: no_router(), look: 0, mappings: [] }
+    // Being cancelled doesn't reach into a `defer`, so the router can still be asked here.
+    defer leave(mut k)
+    while !is_cancelled() {
+        step(mut k, p)
+        show(p, describe(k), k.router.address)
+        let next = std.sys.Clock.now() + CHECK_NETWORKS
+        if has_router(k.router) {
+            for m in k.mappings { next = std.num.min(next, m.due) }
+        } else if !k.mappings.is_empty() { next = std.num.min(next, k.look) }
+        // Whoever wants a port can wait a second for it, which saves having to be woken.
+        loop {
+            let cancelled = try { std.tasks.sleep(std.time.seconds(1))?; false } catch { std.tasks.Cancelled {} => true }
+            if cancelled { return }
+            let changed = p.with { mut b => std.mem.replace(mut b.changed, false) }
+            if changed || std.sys.Clock.now() >= next { break }
+        }
+    }
+}
+
+priv fn no_router() -> Router { Router { upnp: .None, nat_pmp: .None, forever: false, address: .None } }
+priv fn has_router(r: Router) -> bool { r.upnp is .Some(_) || r.nat_pmp is .Some(_) }
+
+priv fn is_cancelled() -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.seconds(0))?; false } catch { std.tasks.Cancelled {} => true }
+}
+
+/// Does what's due: closes what isn't wanted, looks for a router and opens or renews ports.
+priv fn step(mut k: Keeper, p: std.sync.Mutex<Board>) needs { Access } {
+    take_wanted(mut k, p)
+    if k.mappings.is_empty() { return }
+    let now = std.sys.Clock.now()
+    notice_networks(mut k, now)
+    if !has_router(k.router) {
+        if now < k.look { return }
+        show(p, "looking for the router", .None)
+        k.router = (try find_router(k.networks)).ok() ?? no_router()
+        k.look = now + TRY_AGAIN
+        for m in mut k.mappings { m.way = .None; m.due = 0 }
+        if !has_router(k.router) { return }
+    }
+    let renewed = false
+    for m in mut k.mappings {
+        if now < m.due { continue }
+        if m.due != 0 { renewed = true }
+        let answered = try { open_port(mut k.router, mut m)?; true } catch { Silent {} => false }
+        // A cancelled request says nothing about the router, which `leave` still needs.
+        if is_cancelled() { return }
+        if !answered {
+            k.router = no_router()
+            k.look = now + TRY_SOON
+            return
+        }
+    }
+    if renewed { k.router.address = ask_address(k.router) }
+}
+
+/// Matches the mappings to the ports that are wanted now.
+priv fn take_wanted(mut k: Keeper, p: std.sync.Mutex<Board>) needs { Access } {
+    let wanted = p.with { mut b => b.wanted.clone() }
+    let gone: Vec<Mapping> = []
+    let kept: Vec<Mapping> = []
+    for m in move std.mem.take(mut k.mappings) {
+        if is_wanted(wanted, m) { kept.push(m) } else { gone.push(m) }
+    }
+    for w in wanted {
+        let known = false
+        for m in kept { if m.tcp == w.tcp && m.port == w.port { known = true } }
+        if !known { kept.push(Mapping { tcp: w.tcp, port: w.port, way: .None, due: 0, trouble: "" }) }
+    }
+    k.mappings = kept
+    close_ports(k.router, gone, ANSWER_TIMEOUT_MS)
+}
+
+priv fn is_wanted(wanted: Vec<Want>, m: Mapping) -> bool {
+    for w in wanted { if w.tcp == m.tcp && w.port == m.port { return true } }
+    false
+}
+
+/// Looks for a router again if we've moved to another network.
+priv fn notice_networks(mut k: Keeper, now: u64) needs { std.sys.Net } {
+    let networks = (try std.sys.Net.local_addrs()).ok() ?? []
+    networks.retain { ip => ip.octets()[0] != 127 }
+    networks.truncate(MAX_NETWORKS)
+    if networks == k.networks { return }
+    // Others come and go, such as those of containers.
+    let moved = if k.router.upnp is .Some(c) { !networks.contains(c.us) } else { true }
+    k.networks = networks
+    if moved {
+        k.router = no_router()
+        k.look = now
+    }
+}
+
+priv fn describe(k: Keeper) -> str {
+    if k.mappings.is_empty() { return "" }
+    if !has_router(k.router) { return "the router doesn't open ports" }
+    for m in k.mappings {
+        if m.way == .None { return "the router didn't open port ${m.port}: ${m.trouble}" }
+    }
+    let way = if k.mappings[0].way == .Upnp { "UPnP" } else { "NAT-PMP" }
+    let behind = if k.router.address is .Some(a) { is_private(a) } else { false }
+    "opened by the router ($way)${if behind { ", but it's behind another router" } else { "" }}"
+}
+
+/// Whether an address can't be reached from the internet. Providers use 100.64.0.0/10 for
+/// customers who share an address.
+priv fn is_private(a: std.sys.Ipv4Addr) -> bool {
+    let o = a.octets()
+    o[0] == 10 || o[0] == 127 || (o[0] == 172 && o[1] / 16 == 1) || (o[0] == 192 && o[1] == 168) || (o[0] == 100 && o[1] / 64 == 1) || (o[0] == 169 && o[1] == 254)
+}
+
+/// Closes everything, within `LEAVE_MS`.
+priv fn leave(mut k: Keeper) needs { Access } {
+    close_ports(k.router, k.mappings, LEAVE_MS)
+}
+
+/// Opens a port, or keeps it open. It fails if the router doesn't answer.
+priv fn open_port(mut r: Router, mut m: Mapping) needs { Access } fails { Silent } {
+    let now = std.sys.Clock.now()
+    let answered = false
+    if r.upnp is .Some(c) {
+        m.way = .Upnp
+        try {
+            if !r.forever {
+                try { add_mapping(c, m, LEASE)? } catch {
+                    Refused { code, .. } if code == ONLY_FOREVER => r.forever = true
+                    e => fail e
+                }
+            }
+            if r.forever { add_mapping(c, m, 0)? }
+            m.due = now + LEASE / 2 * SECOND
+            return
+        } catch {
+            Refused { why, .. } => { m.trouble = why; answered = true }
+            Silent {} => {}
+        }
+        // `m.way` stays, as the port can be open all the same, and `leave` has to know.
+        if is_cancelled() { fail Silent {} }
+    }
+    if r.nat_pmp is .Some(gateway) {
+        m.way = .NatPmp
+        let answers = nat_pmp(gateway, [mapping_request(m, m.port, LEASE)], ANSWER_TIMEOUT_MS)
+        if read_mapping(answers[0]) is .Some(g) {
+            if g.code == 0 && g.port == m.port {
+                m.due = now + std.num.clamp(g.lease, 2, LEASE) * SECOND / 2
+                return
+            }
+            // Peers are told our own port, so another one is of no use.
+            if g.code == 0 { let _ = nat_pmp(gateway, [mapping_request(m, 0, 0)], ANSWER_TIMEOUT_MS) }
+            m.trouble = nat_pmp_trouble(g.code)
+            answered = true
+        } else if !answered { fail Silent {} }
+    }
+    if !answered { fail Silent {} }
+    m.way = .None
+    m.due = now + TRY_AGAIN
+}
+
+/// Closes the ports that were opened, taking `limit_ms` at most. If it fails, they close by
+/// themselves later.
+priv fn close_ports(r: Router, mappings: Vec<Mapping>, limit_ms: u64) needs { Access } {
+    let end = std.sys.Clock.now() + limit_ms * 1_000_000
+    if r.nat_pmp is .Some(gateway) {
+        let requests: Vec<std.bytes.Bytes> = []
+        for m in mappings { if m.way == .NatPmp { requests.push(mapping_request(m, 0, 0)) } }
+        if !requests.is_empty() { let _ = nat_pmp(gateway, requests, limit_ms / 2) }
+    }
+    let .Some(c) = r.upnp else { return }
+    for m in mappings {
+        if m.way != .Upnp { continue }
+        let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+        if left == 0 { return }
+        try { let _ = call(c, "DeletePortMapping", "<NewRemoteHost></NewRemoteHost><NewExternalPort>${m.port}</NewExternalPort><NewProtocol>${protocol(m)}</NewProtocol>", left)? } catch {
+            Refused { .. } => {}
+            Silent {} => return
+        }
+    }
+}
+
+priv fn ask_address(r: Router) -> Option<std.sys.Ipv4Addr> needs { Access } {
+    if r.upnp is .Some(c) { return upnp_address(c) }
+    let gateway = r.nat_pmp?
+    let answers = nat_pmp(gateway, [address_request()], ANSWER_TIMEOUT_MS)
+    read_address(answers[0])
+}
+
+/// Looks for a router in both ways at once. UPnP routers answer a multicast on their network, and
+/// the one for NAT-PMP is the default gateway.
+priv fn find_router(networks: Vec<std.sys.Ipv4Addr>) -> Router needs { Access } fails { std.sys.IoError } {
+    let r = no_router()
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    // One for each network, to know which of our addresses the router sees, and one for NAT-PMP.
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer close_all(move sockets)
+    let ours: Vec<std.sys.Ipv4Addr> = []
+    for ip in networks {
+        if watch(mut poll, mut sockets, ip) { ours.push(ip) }
+    }
+    let gateways = find_gateways(networks)
+    if !watch(mut poll, mut sockets, std.sys.Ipv4Addr.UNSPECIFIED) { return r }
+    let asked: Vec<str> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + LOOK_FOR
+    let resend: u64 = 0
+    while !is_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        if now >= resend {
+            for i in 0..ours.len() { search_upnp(sockets[i], ours[i]) }
+            for g in gateways { let _ = try std.sys.Net.send_to(sockets[ours.len()], std.sys.SocketAddr.v4(g, NAT_PMP_PORT), address_request()) }
+            resend = now + SECOND
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(std.num.min(resend, end) - now))?
+        for e in ready {
+            let i = e.token.raw
+            packet.clear()
+            let from = try { std.sys.Net.recv_from(sockets[i], mut packet, 2048)?.addr } catch { std.sys.IoError { .. } => continue }
+            let .V4 { ip, port } = from else { continue }
+            if i == ours.len() {
+                if port != NAT_PMP_PORT || !gateways.contains(ip) || r.nat_pmp is .Some(_) { continue }
+                let .Some(address) = read_address(packet) else { continue }
+                r.nat_pmp = .Some(ip)
+                if r.address is .None { r.address = .Some(address) }
+            } else if r.upnp is .None {
+                let .Some(url) = read_search(packet, ip) else { continue }
+                if asked.len() >= MAX_ROUTERS || asked.contains(url) { continue }
+                fetch_control(mut r, url, ip, ours[i])
+                asked.push(url)
+                // An answer over NAT-PMP is a matter of milliseconds.
+                if r.upnp is .Some(_) { end = std.sys.Clock.now() + SECOND / 10 }
+            }
+        }
+    }
+    r
+}
+
+/// Opens a socket at our address `ip` and adds it to `sockets`, with its place there as its token.
+priv fn watch(mut poll: std.sys.Poller, mut sockets: Vec<std.os.Fd>, ip: std.sys.Ipv4Addr) -> bool needs { std.sys.Net, std.sys.Poll } {
+    try {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.v4(ip, 0))?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: sockets.len() }, .of(.Readable))?
+        sockets.push_linear(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn close_all(move sockets: Vec<std.os.Fd>) needs { std.sys.Net } {
+    sockets.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// The default gateway where the system tells us, and else a guess for each network.
+priv fn find_gateways(networks: Vec<std.sys.Ipv4Addr>) -> Vec<std.sys.Ipv4Addr> needs { std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if (try std.sys.Fs.read("/proc/net/route")).ok() is .Some(d) {
+            if read_routes(std.text.from_utf8_lossy(d)) is .Some(g) { return [g] }
+        }
+    }
+    let out: Vec<std.sys.Ipv4Addr> = []
+    for ip in networks {
+        let o = ip.octets()
+        if is_private(ip) { out.push(std.sys.Ipv4Addr.from_octets([o[0], o[1], o[2], 1])) }
+    }
+    out
+}
+
+/// The gateway in Linux's list of routes: the one for every address, with the lowest metric.
+priv fn read_routes(text: str) -> Option<std.sys.Ipv4Addr> {
+    let found: Option<std.sys.Ipv4Addr> = .None
+    let best = std.u64.MAX
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 8 || f[1] != "00000000" || f[7].trim() != "00000000" { continue }
+        let b: [u8; 4] = [0; 4]
+        let size = std.enc.hex_decode(f[2], mut b) ?? 0
+        if size != 4 || bloodorrent.wire.same(b, b"\x00\x00\x00\x00") { continue }
+        let metric = std.num.parse_u64(f[6]) ?? continue
+        if metric < best {
+            best = metric
+            // The kernel prints the number as it lies in memory, on machines that start with the
+            // last byte.
+            found = .Some(std.sys.Ipv4Addr.from_octets([b[3], b[2], b[1], b[0]]))
+        }
+    }
+    found
+}
+
+priv fn search_upnp(fd: std.os.Fd, ip: std.sys.Ipv4Addr) needs { std.sys.Net, std.os.Libc } {
+    for target in TARGETS {
+        let _ = bloodorrent.lan.send_from(fd, ip, SSDP, "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: $target\r\n\r\n")
+    }
+}
+
+/// Where the router at `ip` describes itself. An address elsewhere is refused, or anyone on the
+/// network could make us fetch anything.
+priv fn read_search(d: [u8], ip: std.sys.Ipv4Addr) -> Option<str> {
+    if !d.starts_with(b"HTTP/1.1 200") && !d.starts_with(b"HTTP/1.0 200") { return .None }
+    let url = std.text.from_utf8_lossy(bloodorrent.lan.header(d, "location", mut 0)?)
+    if is_at(url, ip) { .Some(url) } else { .None }
+}
+
+priv fn is_at(url: str, ip: std.sys.Ipv4Addr) -> bool {
+    let u = (try http.parse_url(url)).ok() ?? return false
+    u.scheme is .Http && u.host == ip.text()
+}
+
+/// Fetches the router's description and picks the service that's connected, or else the first.
+priv fn fetch_control(mut r: Router, url: str, ip: std.sys.Ipv4Addr, us: std.sys.Ipv4Addr) needs { http.Client } {
+    let d = (try send(http.ClientRequest.get(url), ANSWER_TIMEOUT_MS)).ok() ?? return
+    if !d.is_ok() { return }
+    for (service, control) in read_services(d.bytes(), url, ip) {
+        let c = Control { url: control.clone(), service: service.clone(), us }
+        let address = upnp_address(c)
+        if address is .Some(_) {
+            r.upnp = .Some(c)
+            r.address = address
+            return
+        }
+        if r.upnp is .None { r.upnp = .Some(c) }
+    }
+}
+
+/// The services in a description that can open ports, and where to call them.
+priv fn read_services(d: [u8], url: str, ip: std.sys.Ipv4Addr) -> Vec<(str, str)> {
+    let base = text_of(d, "URLBase")
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while out.len() < MAX_SERVICES {
+        let s = element(d, "service", mut at) ?? break
+        let kind = text_of(s, "serviceType")
+        let path = text_of(s, "controlURL")
+        if path.is_empty() || !is_service(kind) { continue }
+        let control = join_url(base, path, ip) ?? join_url(url, path, ip) ?? continue
+        out.push((kind, control))
+    }
+    out
+}
+
+priv fn is_service(kind: str) -> bool {
+    for s in TARGETS[..SERVICES] { if kind == s { return true } }
+    false
+}
+
+/// What `path` means at `base`, if that's still at the router.
+priv fn join_url(base: str, path: str, ip: std.sys.Ipv4Addr) -> Option<str> {
+    let url = (try std.url.resolve(base, path)).ok()?.href()
+    if is_at(url, ip) { .Some(url) } else { .None }
+}
+
+/// The contents of the next element `name` from offset `at` on, which moves past it. Prefixes are
+/// ignored. An element inside another of the same name isn't understood, but UPnP has none.
+priv fn element(d: [u8], name: str, mut at: u64) -> Option<[u8]> from { d } {
+    if !next_tag(d, name, mut at) { return .None }
+    if d[at - 2] == '/' { return .Some(d[at..at]) }
+    let from = at
+    if !next_tag(d, "/$name", mut at) { return .None }
+    let end = std.bytes.rfind_byte(d[..at], '<') ?? from
+    .Some(d[from..end])
+}
+
+/// Moves `at` past the next tag `name`, or `/name` for one that ends an element.
+priv fn next_tag(d: [u8], name: str, mut at: u64) -> bool {
+    loop {
+        let open = std.bytes.find_byte(d, at, d.len(), '<')
+        let comment = d[open..].starts_with(b"<!--")
+        let close = if comment { std.bytes.find(d, open, d.len(), b"-->") } else { std.bytes.find_byte(d, open, d.len(), '>') }
+        if close == d.len() {
+            at = close
+            return false
+        }
+        at = close + if comment { 3 } else { 1 }
+        if !comment && is_tag(d[open + 1..close], name) { return true }
+    }
+}
+
+/// Whether the inside of a tag, such as `s:service a="b"`, is one called `name`.
+priv fn is_tag(tag: [u8], name: str) -> bool {
+    let want: [u8] = name
+    let ends = want.starts_with(b"/")
+    if ends != tag.starts_with(b"/") { return false }
+    let from: u64 = if ends { 1 } else { 0 }
+    let to = from
+    while to < tag.len() && !std.bytes.is_space(tag[to]) && tag[to] != '/' {
+        to += 1
+        if tag[to - 1] == ':' { from = to }
+    }
+    bloodorrent.wire.same(tag[from..to], want[if ends { 1 } else { 0 }..])
+}
+
+/// The text of the first element `name`, or nothing.
+priv fn text_of(d: [u8], name: str) -> str {
+    let t = element(d, name, mut 0) ?? return ""
+    std.text.from_utf8_lossy(std.bytes.trim_ascii(t)).replace("&amp;", "&")
+}
+
+priv fn protocol(m: Mapping) -> str { if m.tcp { "TCP" } else { "UDP" } }
+
+priv fn add_mapping(c: Control, m: Mapping, lease: u64) needs { http.Client } fails { Refused, Silent } {
+    let _ = call(c, "AddPortMapping", "<NewRemoteHost></NewRemoteHost><NewExternalPort>${m.port}</NewExternalPort><NewProtocol>${protocol(m)}</NewProtocol><NewInternalPort>${m.port}</NewInternalPort><NewInternalClient>${c.us.text()}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>bloodorrent</NewPortMappingDescription><NewLeaseDuration>$lease</NewLeaseDuration>", ANSWER_TIMEOUT_MS)?
+}
+
+priv fn upnp_address(c: Control) -> Option<std.sys.Ipv4Addr> needs { http.Client } {
+    let d = (try { call(c, "GetExternalIPAddress", "", ANSWER_TIMEOUT_MS)? } catch { Refused { .. } | Silent {} => return .None })
+    let ip = (try std.sys.Ipv4Addr.parse(text_of(d, "NewExternalIPAddress"))).ok()?
+    if ip == std.sys.Ipv4Addr.UNSPECIFIED { .None } else { .Some(ip) }
+}
+
+/// Calls an action of the router's service, and returns the answer.
+priv fn call(c: Control, action: str, arguments: str, limit_ms: u64) -> Vec<u8> needs { http.Client } fails { Refused, Silent } {
+    let body = "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:$action xmlns:u=\"${c.service}\">$arguments</u:$action></s:Body></s:Envelope>\r\n"
+    let req = try {
+        http.ClientRequest.post(c.url).with_text_body(body)
+            .with_header("Content-Type", "text/xml; charset=\"utf-8\"")?
+            .with_header("SOAPAction", "\"${c.service}#$action\"")?
+    } catch { _ => fail Silent {} }
+    let resp = send(move req, limit_ms)?
+    if !resp.is_ok() { fail read_refusal(resp.bytes(), resp.status.to_u64()) }
+    let http.ClientResponse { body: answer, .. } = move resp
+    answer
+}
+
+priv fn send(move req: http.ClientRequest, limit_ms: u64) -> http.ClientResponse needs { http.Client } fails { Silent } {
+    let r = (move req)
+        .with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        .with_max_response_bytes(MAX_REPLY)
+    (try http.Client.execute(r)).ok() ?? fail Silent {}
+}
+
+/// Why the router refused, in words that are safe to show.
+priv fn read_refusal(d: [u8], status: u64) -> Refused {
+    let code = std.num.parse_u64(text_of(d, "errorCode")) ?? 0
+    if code == TAKEN { return Refused { code, why: "another device has it" } }
+    let why = ""
+    for b in std.bytes.of_str(text_of(d, "errorDescription")) {
+        if b >= 32 && b < 127 && why.len() < 60 { why.push_byte(b) }
+    }
+    if why.is_empty() { why = if code == 0 { "HTTP status $status" } else { "error $code" } }
+    Refused { code, why }
+}
+
+/// A NAT-PMP router's answer about a port.
+@derive(Copy, Eq, Show)
+struct Granted {
+    /// 0 is success.
+    code: u64
+    /// The port others can connect to.
+    port: u16
+    /// Seconds until it's closed.
+    lease: u64
+}
+
+/// The version, which is 0, and 0 for "what's our address".
+priv fn address_request() -> std.bytes.Bytes { std.bytes.Bytes.from_vec([0, 0]) }
+
+/// Asks for port `outside`. A lease of 0 closes it.
+priv fn mapping_request(m: Mapping, outside: u16, lease: u64) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.with_capacity(12)
+    q.push_u16_be(if m.tcp { 2 } else { 1 })
+    q.push_u16_be(0)
+    q.push_u16_be(m.port)
+    q.push_u16_be(outside)
+    q.push_u32_be(lease.to_u32())
+    q
+}
+
+/// Whether `d` answers `request`: the same version, the action plus 128 and, for a port, the port.
+priv fn answers(d: [u8], request: [u8]) -> bool {
+    let is_port = request[1] != 0
+    if d.len() < (if is_port { 16 } else { 12 }) || d[0] != 0 || d[1] != request[1] + 128 { return false }
+    // A refusal needn't repeat the port, but one we can't tell apart is of no use.
+    !is_port || bloodorrent.wire.same(d[8..10], request[4..6])
+}
+
+priv fn read_mapping(d: [u8]) -> Option<Granted> {
+    let r = std.bytes.Reader.new(d)
+    r.skip(2)?
+    let code = r.u16_be()?.to_u64()
+    r.skip(6)?
+    let port = r.u16_be()?
+    .Some(Granted { code, port, lease: r.u32_be()?.to_u64() })
+}
+
+priv fn read_address(d: [u8]) -> Option<std.sys.Ipv4Addr> {
+    if !answers(d, b"\x00\x00") || d[2] != 0 || d[3] != 0 { return .None }
+    .Some(std.sys.Ipv4Addr.from_octets([d[8], d[9], d[10], d[11]]))
+}
+
+priv fn nat_pmp_trouble(code: u64) -> str {
+    match code {
+        0 => "another device has it"
+        2 => "not allowed"
+        3 => "it has no connection itself"
+        4 => "too many ports are open"
+        _ => "error $code"
+    }
+}
+
+/// Sends requests to a NAT-PMP router until each has its answer or the time is up. The answers are
+/// in the requests' order, and empty where none came.
+priv fn nat_pmp(gateway: std.sys.Ipv4Addr, requests: Vec<std.bytes.Bytes>, limit_ms: u64) -> Vec<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<std.bytes.Bytes> = []
+    for _ in requests { out.push(std.bytes.Bytes.new()) }
+    let _ = try ask_nat_pmp(gateway, requests, mut out, limit_ms)
+    out
+}
+
+priv fn ask_nat_pmp(gateway: std.sys.Ipv4Addr, requests: Vec<std.bytes.Bytes>, mut out: Vec<std.bytes.Bytes>, limit_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(gateway, NAT_PMP_PORT)
+    let fd = std.sys.bind_udp(.unspecified(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, .of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + limit_ms * 1_000_000
+    let resend: u64 = 0
+    let pause = SECOND / 4
+    let left = requests.len()
+    while left > 0 && !is_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        if now >= resend {
+            for i in 0..requests.len() { if out[i].is_empty() { let _ = std.sys.Net.send_to(fd, addr, requests[i])? } }
+            resend = now + pause
+            pause *= 2
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(std.num.min(resend, end) - now))?
+        if ready.is_empty() { continue }
+        packet.clear()
+        let from = try { std.sys.Net.recv_from(fd, mut packet, 64)?.addr } catch { std.sys.IoError { .. } => continue }
+        if from != addr { continue }
+        for i in 0..requests.len() {
+            if out[i].is_empty() && answers(packet, requests[i]) {
+                out[i].push_bytes(packet)
+                left -= 1
+                break
+            }
+        }
+    }
+}
+
+const ROUTER: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 168, 1, 1])
+const DESCRIPTION: str = "<?xml version=\"1.0\"?>\n<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><!-- <service><serviceType>x</serviceType></service> --><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/l3f</controlURL></service></serviceList><deviceList><n:device a='1'><n:service >\n<n:serviceType> urn:schemas-upnp-org:service:WANIPConnection:1 </n:serviceType><SCPDURL/><n:controlURL>ctl?a=1&amp;b=2</n:controlURL></n:service></n:device></deviceList></device></root>"
+
+priv fn sample(tcp: bool, port: u16) -> Mapping { Mapping { tcp, port, way: .None, due: 0, trouble: "" } }
+
+test "the service that opens ports is found in a description" {
+    let found = read_services(DESCRIPTION, "http://192.168.1.1:5000/a/desc.xml", ROUTER)
+    assert found.len() == 1 && found[0].0 == TARGETS[0] && found[0].1 == "http://192.168.1.1:5000/a/ctl?a=1&b=2"
+    let based = DESCRIPTION.replace("<device>", "<URLBase>http://192.168.1.1:80/b/</URLBase><device>")
+    assert read_services(based, "http://192.168.1.1:5000/a/desc.xml", ROUTER)[0].1 == "http://192.168.1.1/b/ctl?a=1&b=2"
+}
+
+test "a description can't send us elsewhere or trap" {
+    let url = "http://192.168.1.1:5000/desc.xml"
+    assert read_services(DESCRIPTION.replace("ctl?", "http://10.0.0.9/ctl?"), url, ROUTER).is_empty()
+    assert read_services(DESCRIPTION.replace("ctl?", "//10.0.0.9/ctl?"), url, ROUTER).is_empty()
+    // A wrong base is passed over.
+    let based = DESCRIPTION.replace("<device>", "<URLBase>http://10.0.0.9/</URLBase><device>")
+    assert read_services(based, url, ROUTER)[0].1 == "http://192.168.1.1:5000/ctl?a=1&b=2"
+    let d: [u8] = DESCRIPTION
+    for n in 0..d.len() { let _ = read_services(d[..n], url, ROUTER); let _ = read_services(d[n..], url, ROUTER) }
+    for bad in ["<", "<>", "</>", "<service>", "<service/>", "<!--", "<!-->", "<service><serviceType>", "<:><a:/>", "</service><service>"] {
+        assert read_services(bad, url, ROUTER).is_empty()
+    }
+    let many = "<service><serviceType>${TARGETS[0]}</serviceType><controlURL>/c</controlURL></service>".repeat(50)
+    assert read_services(many, url, ROUTER).len() == MAX_SERVICES
+}
+
+test "search answers only count for the router itself" {
+    assert read_search(b"HTTP/1.1 200 OK\r\nST: x\r\nLocation: http://192.168.1.1:5000/d.xml\r\n\r\n", ROUTER) == .Some("http://192.168.1.1:5000/d.xml")
+    let bad: Vec<str> = ["http://192.168.1.2/d.xml", "http://192.168.1.1@10.0.0.9/", "http://192.168.1.1.example/", "https://192.168.1.1/", "file:///etc/passwd", ""]
+    for b in bad { assert read_search("HTTP/1.1 200 OK\r\nLOCATION: $b\r\n\r\n", ROUTER) is .None }
+    assert read_search(b"NOTIFY * HTTP/1.1\r\nLocation: http://192.168.1.1/\r\n\r\n", ROUTER) is .None
+}
+
+test "refusals are read and made safe to show" {
+    let fault = "<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>725</errorCode><errorDescription>Only\x1b[31mPermanent</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+    assert read_refusal(fault, 500) == Refused { code: 725, why: "Only[31mPermanent" }
+    assert read_refusal(b"\xff\xfe", 404) == Refused { code: 0, why: "HTTP status 404" }
+}
+
+test "NAT-PMP answers are matched to their requests" {
+    let q = mapping_request(sample(true, 6881), 6881, 7200)
+    assert bloodorrent.wire.same(q, b"\x00\x02\x00\x00\x1a\xe1\x1a\xe1\x00\x00\x1c\x20")
+    let a = b"\x00\x82\x00\x00\x00\x00\x00\x09\x1a\xe1\x1a\xe2\x00\x00\x00\x3c"
+    assert answers(a, q) && read_mapping(a) == .Some(Granted { code: 0, port: 6882, lease: 60 })
+    assert !answers(a, mapping_request(sample(false, 6881), 6881, 7200)) && !answers(a, mapping_request(sample(true, 6882), 6882, 7200))
+    for n in 0..a.len() { assert !answers(a[..n], q) && read_mapping(a[..n]) is .None }
+    assert read_address(b"\x00\x80\x00\x00\x00\x00\x00\x09\x01\x02\x03\x04") == .Some(.from_octets([1, 2, 3, 4]))
+    assert read_address(b"\x00\x80\x00\x03\x00\x00\x00\x09\x00\x00\x00\x00") is .None && read_address(b"\x00\x80") is .None
+}
+
+test "the default gateway is the one with the lowest metric" {
+    let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+    let routes = "${head}wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\neth0\t00000000\tFE01A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\neth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+    assert read_routes(routes) == .Some(.from_octets([192, 168, 1, 254]))
+    assert read_routes("a\t00000000\tzz\t0\t0\t0\t0\t00000000\n\t\t\n") is .None
+}
+
+test "a port is wanted until everyone has closed it" {
+    let p = new()
+    defer release(move p)
+    open(p, true, 6881)
+    open(p, true, 6881)
+    open(p, false, 6881)
+    close(p, true, 6881)
+    assert p.with { mut b => b.wanted.len() } == 2
+    close(p, true, 6881)
+    close(p, true, 6881)
+    assert p.with { mut b => b.wanted.len() == 1 && !b.wanted[0].tcp }
+}

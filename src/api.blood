@@ -1,0 +1,126 @@
+/// What viewers and the engine say to each other. The full-screen view and the browser page are
+/// both viewers: they send `Command`s and show `Update`s. The engine may run in the same process
+/// or in the background, where these travel as JSON.
+namespace bloodorrent.api
+
+pub const VERSION: str = "1.0.0"
+
+/// Something a viewer wants done. `id` is `Torrent.id`.
+@derive(std.Json, Eq, Show)
+pub enum Command {
+    /// `source` is a magnet link or the absolute path of a `.torrent` file. An empty `dir` is the usual folder.
+    Add { source: str, dir: str }
+    /// The bytes of a `.torrent` file, in base64.
+    AddFile { data: str, dir: str }
+    Pause { id: u64, on: bool }
+    /// Takes a torrent off the list, and its files off the disk if `files` is set.
+    Remove { id: u64, files: bool }
+    Seed { id: u64, on: bool }
+    InOrder { id: u64, on: bool }
+    /// Numbers of files, counted from 1. Those in neither list are downloaded as usual.
+    Files { id: u64, skip: Vec<u64>, high: Vec<u64> }
+    /// Bytes a second; 0 is no limit.
+    Limits { down: u64, up: u64 }
+    /// Moves a torrent's files to another folder.
+    Move { id: u64, dir: str }
+    /// Moves a torrent one place up or down the list, which is the order they start in.
+    Order { id: u64, up: bool }
+    Recheck { id: u64 }
+    /// Ends the engine.
+    Stop
+}
+
+/// What a torrent is doing, for filters and colours.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Kind { Downloading, Seeding, Done, Paused, Waiting, Checking, Failed }
+
+@derive(std.Json, Eq, Show)
+pub struct Torrent {
+    id: u64
+    hash: str
+    name: str
+    dir: str
+    kind: Kind
+    /// What it's doing, in a few words: `2m 5s left`, or why it failed.
+    doing: str
+    /// Bytes wanted, and how many of them are missing. `size` is 0 until it's known.
+    size: u64
+    left: u64
+    down_rate: u64
+    up_rate: u64
+    /// Bytes sent since it was added.
+    uploaded: u64
+    peers: u64
+    files: u64
+    files_chosen: u64
+    seed: bool
+    in_order: bool
+    paused: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Peer {
+    addr: str
+    /// What it calls itself, such as `qBittorrent 5.1`. Comes from a stranger.
+    client: str
+    /// `TCP` or `uTP`.
+    over: str
+    encrypted: bool
+    /// Thousandths of the torrent that it has.
+    has: u64
+    down_rate: u64
+    up_rate: u64
+}
+
+/// Where peers come from: trackers, the DHT, the local network and web seeds.
+@derive(std.Json, Eq, Show)
+pub struct Source { name: str, state: str }
+
+@derive(std.Json, Eq, Show)
+pub struct File {
+    /// Without the folder that all of the torrent's files are in.
+    path: str
+    size: u64
+    left: u64
+    wanted: bool
+    high: bool
+}
+
+/// More about one torrent.
+@derive(std.Json, Eq, Show)
+pub struct Details {
+    id: u64
+    magnet: str
+    peers: Vec<Peer>
+    sources: Vec<Source>
+    files: Vec<File>
+    /// Bytes a second for each of the last seconds, `HISTORY` at most, oldest first.
+    down_history: Vec<u64>
+    up_history: Vec<u64>
+}
+
+pub const HISTORY: u64 = 240
+
+@derive(std.Json, Eq, Show)
+pub struct Update {
+    version: str
+    torrents: Vec<Torrent>
+    down_limit: u64
+    up_limit: u64
+    /// The usual folder, and the free space there. 0 if that isn't known.
+    dir: str
+    free: u64
+    /// The last thing worth telling, such as why a torrent couldn't be added. `message_id` grows with each.
+    message: str
+    message_id: u64
+    /// Of the torrent that the viewer asked about.
+    details: Option<Details>
+}
+
+test "commands and updates read back from JSON" {
+    for c in [Command.Add { source: "magnet:?a", dir: "" }, .Stop, .Files { id: 3, skip: [1], high: [2, 4] }] {
+        assert std.json.decode<Command>(std.json.encode(c))? == c
+    }
+    let u = Update { version: VERSION, torrents: [], down_limit: 0, up_limit: 5, dir: "/d", free: 1, message: "é", message_id: 2, details: .None }
+    assert std.json.decode<Update>(std.json.encode(u))? == u
+}

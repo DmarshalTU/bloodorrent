@@ -1,7 +1,14 @@
 /// Finds peers without trackers, by asking the nodes of the BitTorrent DHT whose ids are
-/// closest to the info hash. We only ask: queries from others aren't answered, and ours say so
-/// (`ro`), so other nodes don't list us.
+/// closest to the info hash. The search only asks: queries from others aren't answered, and ours
+/// say so (`ro`), so other nodes don't list us. `node.blood` is what answers others.
+///
+/// IPv4 and IPv6 are two separate networks of nodes (BEP 32), each with its own socket. Nodes of
+/// either tell us about nodes of both.
 namespace bloodorrent.dht
+
+/// A node, as others tell about it.
+@derive(Copy)
+pub struct Contact { id: [u8; 20], addr: std.sys.SocketAddr }
 
 @derive(Copy, Eq)
 enum State { New, Asked, Answered, Failed }
@@ -13,183 +20,350 @@ struct Node {
     /// Names our query in the node's answer.
     query: u16
     asked: u64
+    /// Whether it was asked a second time.
+    again: bool
     /// Lets us announce to the node.
     token: Vec<u8>
 }
 
-/// A search for the nodes closest to `target`, which `nodes` is sorted by.
+/// The nodes of one address family, sorted by how close they are to the target.
+struct Side {
+    nodes: Vec<Node>
+    /// -1 while this family can't be used.
+    fd: i32
+    /// When the first node was asked, or 0.
+    begun: u64
+}
+
+/// A search for the nodes closest to `target`.
 struct Search {
     us: [u8; 20]
     target: [u8; 20]
-    nodes: Vec<Node>
+    /// One for IPv4 and one for IPv6, see `family`.
+    sides: [Side; 2]
     next_query: u16
+    /// Addresses of well-known nodes, kept until a search succeeds.
+    entrances: Vec<std.sys.SocketAddr>
+    /// How many nodes have answered in this search.
+    answered: u64
     /// The peers found in this search.
     peers: Set<str>
 }
 
 /// Well-known nodes to start from.
-const ENTRANCES: [str; 4] = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "dht.libtorrent.org:25401", "router.utorrent.com:6881"]
+pub const ENTRANCES: [str; 5] = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "dht.libtorrent.org:25401", "router.utorrent.com:6881", "router.bt.ouinet.work:6881"]
 const SECOND: u64 = 1_000_000_000
 const ANSWER_TIMEOUT: u64 = 2 * SECOND
+/// Packets get lost, so a node that's silent for this long is asked once more.
+const ASK_AGAIN: u64 = SECOND
+/// How long the well-known nodes are asked every second, while fewer than `ENOUGH` nodes answer:
+/// packets get lost, and many of the nodes they tell about are gone.
+const OPENING: u64 = 10 * SECOND
+const ENOUGH: u64 = 8
 const SEARCH_TIMEOUT: u64 = 30 * SECOND
-/// Queries waiting for an answer.
+/// Queries of one family waiting for an answer.
 const PARALLEL: u64 = 24
 /// The search ends once this many of the closest nodes have answered or failed.
 const CLOSEST: u64 = 32
 const MAX_NODES: u64 = 300
-/// How many nodes are told that we have the torrent.
+/// How many nodes of each family are told that we have the torrent.
 const ANNOUNCE_TO: u64 = 8
+/// Names an announcement, whose answer nobody waits for.
+const ANNOUNCEMENT: u16 = 0x616e
 /// Seconds between searches: fewer after one that found little.
 const PAUSE: u64 = 180
 const PAUSE_FEW: u64 = 30
 const PAUSE_EMPTY: u64 = 15
+/// After the first, second and later searches in a row that hardly anyone answered.
+const PAUSE_SILENT: [u64; 3] = [2, 5, 15]
 /// Fewer different peers than this is little.
 const FEW: u64 = 60
 
-/// Bytes in a saved node: its id, address and port.
-const SAVED: u64 = 26
-const MAX_SAVED: u64 = 100
+/// Bytes in a compact node: its id, address and port.
+const COMPACT: u64 = 26
+const COMPACT6: u64 = 38
+/// Nodes of each family in a cache file.
+pub const MAX_SAVED: u64 = 100
+/// The most bytes we take in one packet.
+const MAX_PACKET: u64 = 4096
+/// Asks for nodes of both families. Without it, a node only tells about its own.
+pub const WANT_BOTH: str = "4:wantl2:n42:n6e"
+
+pub const V4: u64 = 0
+pub const V6: u64 = 1
+/// Tells the search that a name was looked up.
+const RESOLVED: u64 = 2
+
+/// `V4` or `V6`: which side of a search or a node an address belongs to.
+pub fn family(a: std.sys.SocketAddr) -> u64 { if a.is_v6() { V6 } else { V4 } }
 
 pub bundle Access = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 
 /// Searches again and again until the scope is cancelled, sending the peers it finds to `news`.
 /// `port` is where we take connections, or 0 if we don't.
 pub fn follow(info_hash: [u8; 20], us: [u8; 20], port: u16, cache: str, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } {
-    let s = Search { us, target: info_hash, nodes: [], next_query: 0, peers: Set.new() }
+    let s = new_search(us, info_hash)
     // Without a cache, the well-known nodes are asked.
-    if (try std.sys.Fs.read(cache)).ok() is .Some(d) { take_nodes(mut s, d) }
+    if (try std.sys.Fs.read(cache)).ok() is .Some(d) { take_nodes(mut s, read_cache(d)) }
+    let silent: u64 = 0
     loop {
         s.peers.clear()
         let trouble = try { search(mut s, port, news, waker)?; "" } catch {
             std.sys.IoError { kind, .. } => kind.message()
             std.tasks.Cancelled {} => return
         }
-        let answered: u64 = 0
-        for n in s.nodes { if n.state == .Answered { answered += 1 } }
-        if trouble.is_empty() && answered == 0 { trouble = "no answer" }
+        let worked = s.answered >= ENOUGH
+        for side in mut s.sides { side.finish(worked) }
+        if trouble.is_empty() && s.answered == 0 { trouble = "no answer" }
         if trouble.is_empty() && s.peers.is_empty() { trouble = "no peers yet" }
-        if !trouble.is_empty() {
-            let _ = news.try_send(.Trouble("DHT: $trouble"))
-            waker.wake()
-        }
-        // The nodes that answered are where the next search starts.
-        s.nodes.retain { n => n.state == .Answered }
-        // It only saves time, so failing to write it doesn't matter.
-        if answered > 0 { let _ = try std.sys.Fs.write_atomic(cache, saved(s)) }
-        for n in mut s.nodes { n.state = .New }
+        let _ = news.try_send(.State { name: "DHT", state: if trouble.is_empty() { "${s.peers.len()} peers" } else { trouble.clone() }, bad: !trouble.is_empty() })
+        waker.wake()
         let pause = if s.peers.is_empty() { PAUSE_EMPTY } else if s.peers.len() < FEW { PAUSE_FEW } else { PAUSE }
+        if worked {
+            silent = 0
+            s.entrances.clear()
+            // It only saves time, so failing to write it doesn't matter.
+            let _ = try std.sys.Fs.write_atomic(cache, saved(s))
+        } else if s.peers.is_empty() {
+            pause = PAUSE_SILENT[std.num.min(silent, 2)]
+            silent += 1
+        }
         let cancelled = try { std.tasks.sleep(std.time.seconds(pause.to_i64()))?; false } catch { std.tasks.Cancelled {} => true }
         if cancelled { return }
     }
 }
 
+priv fn new_search(us: [u8; 20], target: [u8; 20]) -> Search {
+    let v4 = Side { nodes: [], fd: -1, begun: 0 }
+    let v6 = Side { nodes: [], fd: -1, begun: 0 }
+    Search { us, target, sides: [v4, v6], next_query: 0, entrances: [], answered: 0, peers: Set.new() }
+}
+
+/// Readies the nodes for the next search, which starts from those that answered. If hardly anyone
+/// did (`worked` is false) it's likely our network, and if this family couldn't be used the nodes
+/// weren't asked, so then all are kept.
+priv fn Side.finish(mut side: Side, worked: bool) {
+    if worked && side.fd >= 0 { side.nodes.retain { n => n.state == .Answered } }
+    side.fd = -1
+    for n in mut side.nodes { n.state = .New }
+}
+
+priv fn Side.begin(mut side: Side, fd: i32) {
+    side.fd = fd
+    side.begun = 0
+}
+
+/// Whether nodes were asked long ago, and none has answered.
+priv fn Side.is_dead(side: Side, now: u64) -> bool {
+    side.begun != 0 && now - side.begun > 2 * ANSWER_TIMEOUT && !side.nodes.any { n => n.state == .Answered }
+}
+
 priv fn search(mut s: Search, port: u16, news: std.sync.Channel<bloodorrent.swarm.News>, waker: std.sys.Waker) needs { Access, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
-    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true)?
+    let v4 = open_socket(0, false)?
+    defer close_socket(v4)
+    let v6 = if has_v6() { (try open_socket(0, true)).ok() ?? -1 } else { -1 }
+    defer close_socket(v6)
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
-    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, .of(.Readable))?
-    let entered = false
-    if s.nodes.len() < ANNOUNCE_TO {
-        for place in ENTRANCES { if enter(s, fd, place) { entered = true } }
-    }
-    // Only now, as looking up the entrances' addresses can take a while.
-    let start = std.sys.Clock.now()
-    let ready: Vec<std.sys.PollEvent> = []
-    let packet = std.bytes.Bytes.new()
-    loop {
-        // Zero seconds only checks whether we've been cancelled.
-        std.tasks.sleep(std.time.seconds(0))?
-        let now = std.sys.Clock.now()
-        let waiting = ask_closest(mut s, fd, now)
-        // The entrances aren't in `nodes`, so nothing is waited for until one answers.
-        let opening = entered && s.nodes.is_empty() && now - start < 2 * ANSWER_TIMEOUT
-        if (waiting == 0 && !opening) || now - start > SEARCH_TIMEOUT { break }
-        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(SECOND / 10))?
+    std.sys.Poll.register(mut poll, v4, std.sys.Token { raw: V4 }, .of(.Readable))?
+    if v6 >= 0 { std.sys.Poll.register(mut poll, v6, std.sys.Token { raw: V6 }, .of(.Readable))? }
+    let resolved = poll.waker(std.sys.Token { raw: RESOLVED })?
+    defer resolved.release()
+    s.sides[V4].begin(v4)
+    s.sides[V6].begin(v6)
+    s.answered = 0
+    let found: std.sync.Channel<Vec<std.sys.SocketAddr>> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move found)
+    let fds: [i32; 2] = [v4, v6]
+    scope {
+        let lookups = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        defer lookups.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        let start = std.sys.Clock.now()
+        // Names still being looked up. Each has its own task, as one can take many seconds.
+        let missing: u64 = 0
+        let looked_up = !s.entrances.is_empty()
+        let next_knock = start
+        let ready: Vec<std.sys.PollEvent> = []
+        let packet = std.bytes.Bytes.new()
         loop {
-            packet.clear()
-            let from = try { std.sys.Net.recv_from(fd, mut packet, 4096)?.addr } catch { std.sys.IoError { .. } => break }
-            // Anyone can send us anything; what makes no sense is dropped.
-            let peers = on_answer(mut s, from, packet) ?? []
-            if !peers.is_empty() {
-                for p in peers { let _ = s.peers.insert(p.text()) }
-                let _ = news.try_send(.Peers(peers))
-                waker.wake()
+            // Zero seconds only checks whether we've been cancelled.
+            std.tasks.sleep(std.time.seconds(0))?
+            let now = std.sys.Clock.now()
+            // Known nodes are faster, unless most have gone.
+            if !looked_up && (s.sides[V4].nodes.len() < ENOUGH || (s.answered < ENOUGH && now - start > ANSWER_TIMEOUT)) {
+                looked_up = true
+                for i in 0..ENTRANCES.len() {
+                    missing += 1
+                    lookups.push_linear(fork { let _ = found.try_send(look_up(ENTRANCES[i])); resolved.wake() })
+                }
+            }
+            while found.try_recv() is .Ok(addrs) {
+                missing -= 1
+                if s.answered < ENOUGH { for a in addrs { knock(s, a) } }
+                s.entrances.append_move(addrs)
+            }
+            if now >= next_knock {
+                next_knock = now + SECOND
+                if s.answered < ENOUGH { for a in s.entrances { knock(s, a) } }
+            }
+            // Some networks have IPv6 on paper only, which shouldn't hold up the rest.
+            if s.sides[V6].is_dead(now) { s.sides[V6].fd = -1 }
+            let waiting = ask_closest(mut s, V4, now) + ask_closest(mut s, V6, now)
+            let opening = s.answered < ENOUGH && (missing > 0 || !looked_up || !s.entrances.is_empty()) && now - start < OPENING
+            if (waiting == 0 && !opening) || now - start > SEARCH_TIMEOUT { break }
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(SECOND / 10))?
+            for e in ready {
+                if e.token.raw == RESOLVED { continue }
+                while receive(fds[e.token.raw], mut packet) is .Some(from) {
+                    // Anyone can send us anything; what makes no sense is dropped.
+                    let peers = on_answer(mut s, from, packet) ?? []
+                    if !peers.is_empty() {
+                        for p in peers { let _ = s.peers.insert(p.text()) }
+                        let _ = news.try_send(.Peers(peers))
+                        waker.wake()
+                    }
+                }
             }
         }
+        if port != 0 {
+            announce(s, V4, port)
+            announce(s, V6, port)
+        }
     }
-    if port != 0 { announce(s, fd, port) }
+    // Names that took too long are there for the next search.
+    while found.try_recv() is .Ok(addrs) { s.entrances.append_move(addrs) }
 }
 
-/// Asks a well-known node. False if it can't be reached.
-priv fn enter(s: Search, fd: std.os.Fd, place: str) -> bool needs { std.sys.Net, std.sys.Dns } {
+/// Asks a well-known node.
+priv fn knock(s: Search, a: std.sys.SocketAddr) needs { std.sys.Net } { let _ = send(s.sides[family(a)].fd, a, get_peers(s, 0)) }
+
+/// A UDP socket for one address family that never waits, on `port` or on any if that's 0.
+pub fn open_socket(port: u16, v6: bool) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(if v6 { .V6 } else { .V4 }, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    // Otherwise it would want the IPv4 port as well.
+    if v6 { std.sys.Net.set_v6_only(fd, true)? }
+    std.sys.Net.bind(fd, if v6 { std.sys.SocketAddr.unspecified_v6(port) } else { std.sys.SocketAddr.unspecified(port) })?
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.os.into_raw(move fd)
+}
+
+pub fn close_socket(raw: i32) needs { std.sys.Net } {
+    if raw < 0 { return }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends a packet. False if it can't be.
+pub fn send(raw: i32, to: std.sys.SocketAddr, d: [u8]) -> bool needs { std.sys.Net } {
+    if raw < 0 { return false }
+    let fd = std.os.from_raw(raw)
+    let sent = try { std.sys.Net.send_to(fd, to, d)? > 0 } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+/// Puts the next packet in `packet`, and returns who sent it. Nothing once all have been read.
+pub fn receive(raw: i32, mut packet: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    packet.clear()
+    let fd = std.os.from_raw(raw)
+    let from = try { Option.Some(std.sys.Net.recv_from(fd, mut packet, MAX_PACKET)?.addr) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move fd)
+    from
+}
+
+/// Whether there's a way to the IPv6 internet. Connecting a UDP socket only asks the system for
+/// a route; nothing is sent.
+pub fn has_v6() -> bool needs { std.sys.Net } {
     try {
-        let colon = place.find(":")?
-        let host = place[..colon].clone()
-        let port = std.num.parse_u64(place[colon + 1..])?.to_u16()
-        for addr in std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)? {
-            if addr.is_v4() {
-                return std.sys.Net.send_to(fd, addr, get_peers(s, 0))? > 0
-            }
-        }
-        false
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow {} | std.NotFound {} => false
-        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } => false
-        std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => false
-    }
+        let fd = std.sys.Net.socket(.V6, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        // Google's name server, but any address out there would do.
+        std.sys.Net.connect_fd(fd, std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0x2001_4860_4860_0000, lo: 0x8888 }, 53))?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
-/// Gives up on slow nodes and asks the closest new ones. Returns how many we're waiting for.
-priv fn ask_closest(mut s: Search, fd: std.os.Fd, now: u64) -> u64 needs { std.sys.Net } {
+/// The addresses of a well-known node: at most one of each family, none if it can't be found.
+pub fn look_up(place: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let found: Vec<std.sys.SocketAddr> = []
+    let colon = place.find(":") ?? return found
+    let port = (std.num.parse_u64(place[colon + 1..]) ?? 0).to_u16()
+    let hosts = (try std.sys.Dns.resolve(place[..colon].clone())).ok() ?? []
+    for addr in (try std.sys.SocketAddr.from_dns(hosts, port)).ok() ?? [] {
+        if !(found.any { f => f.is_v6() == addr.is_v6() }) { found.push(addr) }
+    }
+    found
+}
+
+/// Gives up on slow nodes and asks the closest new ones of family `f`. Returns how many we're
+/// waiting for.
+priv fn ask_closest(mut s: Search, f: u64, now: u64) -> u64 needs { std.sys.Net } {
+    if s.sides[f].fd < 0 { return 0 }
     let waiting: u64 = 0
-    for n in mut s.nodes {
+    for n in mut s.sides[f].nodes {
         if n.state == .Asked { if now - n.asked > ANSWER_TIMEOUT { n.state = .Failed } else { waiting += 1 } }
     }
     let considered: u64 = 0
-    for i in 0..s.nodes.len() {
+    for i in 0..s.sides[f].nodes.len() {
         if considered >= CLOSEST || waiting >= PARALLEL { break }
-        if s.nodes[i].state == .Failed { continue }
+        let state = s.sides[f].nodes[i].state
+        if state == .Failed { continue }
         considered += 1
-        if s.nodes[i].state != .New { continue }
-        s.next_query = s.next_query.wrapping_add(1)
-        s.nodes[i].query = s.next_query
-        s.nodes[i].asked = now
-        s.nodes[i].state = .Asked
-        let sent = try { std.sys.Net.send_to(fd, s.nodes[i].addr, get_peers(s, s.next_query))? > 0 } catch { std.sys.IoError { .. } => false }
-        if sent { waiting += 1 } else { s.nodes[i].state = .Failed }
+        if state == .Asked && !s.sides[f].nodes[i].again && now - s.sides[f].nodes[i].asked > ASK_AGAIN {
+            // The closer ones have all been asked. The first answer counts, whichever it's for.
+            s.sides[f].nodes[i].again = true
+            let _ = send(s.sides[f].fd, s.sides[f].nodes[i].addr, get_peers(s, s.sides[f].nodes[i].query))
+        }
+        if state != .New { continue }
+        // 0 is for the entrances.
+        s.next_query = std.num.max(s.next_query.wrapping_add(1), 1)
+        let sent = send(s.sides[f].fd, s.sides[f].nodes[i].addr, get_peers(s, s.next_query))
+        s.sides[f].nodes[i].query = s.next_query
+        s.sides[f].nodes[i].asked = now
+        s.sides[f].nodes[i].again = false
+        s.sides[f].nodes[i].state = if sent { .Asked } else { .Failed }
+        if !sent { continue }
+        waiting += 1
+        if s.sides[f].begun == 0 { s.sides[f].begun = now }
     }
     waiting
 }
 
-priv fn get_peers(s: Search, query: u16) -> std.bytes.Bytes {
-    let q = std.bytes.Bytes.new()
+/// A query. `args` are its arguments after our id, in alphabetical order.
+pub fn query(us: [u8], name: str, args: [u8], number: u16, read_only: bool) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.with_capacity(args.len() + 80)
     q.push_str("d1:ad2:id20:")
-    q.push_bytes(s.us)
-    q.push_str("9:info_hash20:")
-    q.push_bytes(s.target)
-    q.push_str("e1:q9:get_peers2:roi1e1:t2:")
-    q.push_u16_be(query)
+    q.push_bytes(us)
+    q.push_bytes(args)
+    q.push_str("e1:q${name.len()}:$name")
+    if read_only { q.push_str("2:roi1e") }
+    q.push_str("1:t2:")
+    q.push_u16_be(number)
     q.push_str("1:y1:qe")
     q
 }
 
-/// Tells the closest nodes that we take connections for this torrent.
-priv fn announce(s: Search, fd: std.os.Fd, port: u16) needs { std.sys.Net } {
+priv fn get_peers(s: Search, number: u16) -> std.bytes.Bytes {
+    let args = std.bytes.Bytes.new()
+    args.push_str("9:info_hash20:")
+    args.push_bytes(s.target)
+    if s.sides[V6].fd >= 0 { args.push_str(WANT_BOTH) }
+    query(s.us, "get_peers", args, number, true)
+}
+
+/// Tells the closest nodes of family `f` that we take connections for this torrent.
+priv fn announce(s: Search, f: u64, port: u16) needs { std.sys.Net } {
     let told: u64 = 0
-    for n in s.nodes {
+    for n in s.sides[f].nodes {
         if told == ANNOUNCE_TO { return }
         if n.state != .Answered || n.token.is_empty() { continue }
-        let q = std.bytes.Bytes.new()
-        q.push_str("d1:ad2:id20:")
-        q.push_bytes(s.us)
-        q.push_str("9:info_hash20:")
-        q.push_bytes(s.target)
-        q.push_str("4:porti${port}e5:token${n.token.len()}:")
-        q.push_bytes(n.token)
-        q.push_str("e1:q13:announce_peer2:roi1e1:t2:an1:y1:qe")
-        let _ = try std.sys.Net.send_to(fd, n.addr, q)
+        let args = std.bytes.Bytes.new()
+        args.push_str("9:info_hash20:")
+        args.push_bytes(s.target)
+        args.push_str("4:porti${port}e5:token${n.token.len()}:")
+        args.push_bytes(n.token)
+        let _ = send(s.sides[f].fd, n.addr, query(s.us, "announce_peer", args, ANNOUNCEMENT, true))
         told += 1
     }
 }
@@ -198,14 +372,13 @@ priv fn announce(s: Search, fd: std.os.Fd, port: u16) needs { std.sys.Net } {
 priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.sys.SocketAddr> fails { bloodorrent.bencode.Bad } {
     let peers: Vec<std.sys.SocketAddr> = []
     let .Some(r) = bloodorrent.bencode.find(d, 0, b"r")? else { return peers }
-    let t = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"t")?)?
-    if t.len() != 2 { return peers }
-    let query = ((t[0].to_u64() << 8) | t[1].to_u64()).to_u16()
+    let number = number_of(d)? ?? return peers
     // Query 0 went to the entrances. Anyone else has to have been asked.
-    if query != 0 {
+    if number != 0 {
         let known = false
-        for n in mut s.nodes {
-            if n.state == .Asked && n.query == query && n.addr == from {
+        for n in mut s.sides[family(from)].nodes {
+            // On a busy line answers can come after we gave up on them.
+            if (n.state == .Asked || n.state == .Failed) && n.query == number && n.addr == from {
                 n.state = .Answered
                 if bloodorrent.bencode.find(d, r, b"token")? is .Some(at) { n.token = bloodorrent.bencode.text(d, at)?.to_vec() }
                 known = true
@@ -213,11 +386,9 @@ priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.s
             }
         }
         if !known { return peers }
+        s.answered += 1
     }
-    if bloodorrent.bencode.find(d, r, b"nodes")? is .Some(at) {
-        let list = bloodorrent.bencode.text(d, at)?
-        take_nodes(mut s, list)
-    }
+    take_nodes(mut s, read_nodes(d, r)?)
     if bloodorrent.bencode.find(d, r, b"values")? is .Some(at) {
         for v in bloodorrent.bencode.items(d, at)? {
             let peer = bloodorrent.bencode.text(d, v)?
@@ -228,43 +399,94 @@ priv fn on_answer(mut s: Search, from: std.sys.SocketAddr, d: [u8]) -> Vec<std.s
     peers
 }
 
-/// Remembers nodes from their compact form, which is also how they're saved.
-priv fn take_nodes(mut s: Search, list: [u8]) {
-    for i in 0..list.len() / SAVED {
-        let at = i * SAVED
-        let found: Vec<std.sys.SocketAddr> = []
-        bloodorrent.wire.push_peers(mut found, list[at + 20..at + SAVED])
-        if !found.is_empty() { remember(mut s, bloodorrent.metainfo.hash_at(list, at), found[0]) }
+/// Which of our queries a packet answers. Nothing if it can't be one of ours.
+pub fn number_of(d: [u8]) -> Option<u16> fails { bloodorrent.bencode.Bad } {
+    let t = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"t")?)?
+    if t.len() == 2 { .Some((t[0].to_u16() << 8) | t[1].to_u16()) } else { .None }
+}
+
+/// The nodes of both families in the dictionary at `at`: an answer, or a cache file.
+pub fn read_nodes(d: [u8], at: u64) -> Vec<Contact> fails { bloodorrent.bencode.Bad } {
+    let found: Vec<Contact> = []
+    if bloodorrent.bencode.find(d, at, b"nodes")? is .Some(v) { push_contacts(mut found, bloodorrent.bencode.text(d, v)?, COMPACT) }
+    if bloodorrent.bencode.find(d, at, b"nodes6")? is .Some(v) { push_contacts(mut found, bloodorrent.bencode.text(d, v)?, COMPACT6) }
+    found
+}
+
+/// Reads compact nodes of `size` bytes each.
+priv fn push_contacts(mut found: Vec<Contact>, list: [u8], size: u64) {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for i in 0..list.len() / size {
+        let at = i * size
+        addrs.clear()
+        let place = list[at + 20..at + size]
+        if size == COMPACT { bloodorrent.wire.push_peers(mut addrs, place) } else { bloodorrent.wire.push_peers6(mut addrs, place) }
+        if !addrs.is_empty() { found.push(Contact { id: bloodorrent.metainfo.hash_at(list, at), addr: addrs[0] }) }
     }
 }
 
-priv fn saved(s: Search) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    for n in s.nodes {
-        if out.len() >= MAX_SAVED * SAVED { break }
-        if n.addr is .V4 { ip, port } {
-            out.push_bytes(n.id)
-            out.push_u32_be(ip.bits())
-            out.push_u16_be(port)
-        }
+/// An address in compact form: 6 bytes for IPv4, 18 for IPv6.
+pub fn push_addr(mut out: std.bytes.Bytes, a: std.sys.SocketAddr) {
+    match a {
+        .V4 { ip, port } => { out.push_u32_be(ip.bits()); out.push_u16_be(port) }
+        .V6 { ip, port, .. } => { out.push_u64_be(ip.hi); out.push_u64_be(ip.lo); out.push_u16_be(port) }
     }
+}
+
+pub fn push_contact(mut out: std.bytes.Bytes, id: [u8], addr: std.sys.SocketAddr) {
+    out.push_bytes(id)
+    push_addr(mut out, addr)
+}
+
+/// Compact nodes of both families as the entries of a dictionary, for `read_nodes`.
+pub fn push_nodes(mut out: std.bytes.Bytes, nodes: [u8], nodes6: [u8]) {
+    out.push_str("5:nodes${nodes.len()}:")
+    out.push_bytes(nodes)
+    out.push_str("6:nodes6${nodes6.len()}:")
+    out.push_bytes(nodes6)
+}
+
+/// The nodes in a cache file. Versions before 1.0 wrote only compact IPv4 nodes, without anything
+/// around them.
+pub fn read_cache(d: [u8]) -> Vec<Contact> {
+    let found: Vec<Contact> = []
+    if d.is_empty() { return found }
+    if d[0] == 'd' && (try bloodorrent.bencode.skip(d, 0)) is .Ok(end) && end == d.len() { return read_nodes(d, 0) ?? found }
+    push_contacts(mut found, d, COMPACT)
+    found
+}
+
+/// The closest nodes of each family, as a cache file.
+priv fn saved(s: Search) -> std.bytes.Bytes {
+    let lists = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    for f in 0..2 {
+        for i in 0..std.num.min(s.sides[f].nodes.len(), MAX_SAVED) { push_contact(mut lists[f], s.sides[f].nodes[i].id, s.sides[f].nodes[i].addr) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d")
+    push_nodes(mut out, lists[V4], lists[V6])
+    out.push_str("e")
     out
 }
 
+priv fn take_nodes(mut s: Search, found: Vec<Contact>) {
+    for c in found { remember(mut s.sides[family(c.addr)].nodes, s.target, c) }
+}
+
 /// Puts a node in its place by distance, if it's new and close enough.
-priv fn remember(mut s: Search, id: [u8; 20], addr: std.sys.SocketAddr) {
-    let place = s.nodes.len()
-    for i in 0..s.nodes.len() {
-        if s.nodes[i].addr == addr || bloodorrent.wire.same(s.nodes[i].id, id) { return }
-        if place == s.nodes.len() && closer(id, s.nodes[i].id, s.target) { place = i }
+priv fn remember(mut nodes: Vec<Node>, target: [u8; 20], c: Contact) {
+    let place = nodes.len()
+    for i in 0..nodes.len() {
+        if nodes[i].addr == c.addr || bloodorrent.wire.same(nodes[i].id, c.id) { return }
+        if place == nodes.len() && closer(c.id, nodes[i].id, target) { place = i }
     }
     if place >= MAX_NODES { return }
-    let _ = try s.nodes.insert(place, Node { id, addr, state: .New, query: 0, asked: 0, token: [] })
-    s.nodes.truncate(MAX_NODES)
+    let _ = try nodes.insert(place, Node { id: c.id, addr: c.addr, state: .New, query: 0, asked: 0, again: false, token: [] })
+    nodes.truncate(MAX_NODES)
 }
 
 /// Whether `a` is closer to `target` than `b`: distance is the ids' XOR, as a number.
-priv fn closer(a: [u8], b: [u8], target: [u8]) -> bool {
+pub fn closer(a: [u8], b: [u8], target: [u8]) -> bool {
     for i in 0..20 {
         if a[i] != b[i] { return a[i] ^ target[i] < b[i] ^ target[i] }
     }
@@ -277,38 +499,79 @@ priv fn id_of(first: u8) -> [u8; 20] {
     id
 }
 
-priv fn sample() -> Search { Search { us: id_of(1), target: id_of(0x80), nodes: [], next_query: 0, peers: Set.new() } }
+priv fn sample() -> Search { new_search(id_of(1), id_of(0x80)) }
 
-test "nodes are kept by distance, once each" {
+priv fn at_v4(last: u8, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, last]), port) }
+priv fn at_v6(last: u64, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0x2001_0db8_0000_0000, lo: last }, port) }
+
+test "nodes are kept by distance, once each, and apart by family" {
     let s = sample()
     let found: Vec<(u8, u8)> = [(1, 0x00), (2, 0x81), (3, 0xc0), (3, 0x82), (4, 0x81)]
-    for (last, first) in found {
-        remember(mut s, id_of(first), std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, last]), 1))
-    }
-    assert s.nodes.len() == 3
+    for (last, first) in found { take_nodes(mut s, [Contact { id: id_of(first), addr: at_v4(last, 1) }]) }
+    take_nodes(mut s, [Contact { id: id_of(0x81), addr: at_v6(7, 2) }])
+    assert s.sides[V4].nodes.len() == 3 && s.sides[V6].nodes.len() == 1
+    assert s.sides[V4].nodes[0].id[0] == 0x81 && s.sides[V4].nodes[1].id[0] == 0xc0 && s.sides[V4].nodes[2].id[0] == 0x00
     let copy = sample()
-    take_nodes(mut copy, saved(s))
-    assert copy.nodes.len() == 3 && copy.nodes[1].addr == s.nodes[1].addr
-    assert s.nodes[0].id[0] == 0x81 && s.nodes[1].id[0] == 0xc0 && s.nodes[2].id[0] == 0x00
+    take_nodes(mut copy, read_cache(saved(s)))
+    assert copy.sides[V4].nodes.len() == 3 && copy.sides[V4].nodes[1].addr == s.sides[V4].nodes[1].addr
+    assert copy.sides[V6].nodes.len() == 1 && copy.sides[V6].nodes[0].addr == at_v6(7, 2)
+}
+
+test "cache files of old versions load, and broken ones do no harm" {
+    let old = read_cache(b"dbbbbbbbbbbbbbbbbbbb\x0a\x00\x00\x02\x1a\xe1cccccccccccccccccccc\x0a\x00\x00\x03\x1a\xe2")
+    assert old.len() == 2 && old[0].addr == at_v4(2, 6881) && old[0].id[0] == 'd' && old[1].addr == at_v4(3, 6882)
+    assert read_cache(b"").is_empty() && read_cache(b"d").is_empty() && read_cache(b"de").is_empty() && read_cache(b"d5:nodesi1ee").is_empty()
 }
 
 test "answers give nodes, peers and a token, but only from nodes we asked" {
     let s = sample()
-    let a = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 6881)
-    remember(mut s, id_of(0x81), a)
-    s.nodes[0].state = .Asked
-    s.nodes[0].query = 0x4142
-    let d = b"d1:rd2:id20:aaaaaaaaaaaaaaaaaaaa5:nodes26:bbbbbbbbbbbbbbbbbbbb\x0a\x00\x00\x02\x1a\xe15:token2:xy6:valuesl6:\x0a\x00\x00\x03\x1a\xe1ee1:t2:AB1:y1:re"
-    let stranger = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 9]), 6881)
-    assert on_answer(mut s, stranger, d)?.is_empty() && s.nodes.len() == 1
+    let a = at_v4(1, 6881)
+    take_nodes(mut s, [Contact { id: id_of(0x81), addr: a }])
+    s.sides[V4].nodes[0].state = .Asked
+    s.sides[V4].nodes[0].query = 0x4142
+    let d = b"d1:rd2:id20:aaaaaaaaaaaaaaaaaaaa5:nodes26:bbbbbbbbbbbbbbbbbbbb\x0a\x00\x00\x02\x1a\xe16:nodes638:cccccccccccccccccccc\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x1a\xe15:token2:xy6:valuesl6:\x0a\x00\x00\x03\x1a\xe1ee1:t2:AB1:y1:re"
+    assert on_answer(mut s, at_v4(9, 6881), d)?.is_empty() && s.sides[V4].nodes.len() == 1
     let peers = on_answer(mut s, a, d)?
     assert peers.len() == 1 && peers[0].text() == "10.0.0.3:6881"
-    assert s.nodes.len() == 2 && s.nodes[0].state == .Answered && bloodorrent.wire.same(s.nodes[0].token, b"xy")
+    assert s.sides[V4].nodes.len() == 2 && s.sides[V4].nodes[0].state == .Answered && bloodorrent.wire.same(s.sides[V4].nodes[0].token, b"xy")
+    assert s.sides[V6].nodes.len() == 1 && s.sides[V6].nodes[0].addr == at_v6(5, 6881)
     assert (try on_answer(mut s, a, b"garbage")).is_err()
 }
 
-test "queries are valid bencode" {
-    let q = get_peers(sample(), 0x4142)
-    assert bloodorrent.bencode.skip(q, 0)? == q.len()
-    assert std.bytes.to_str(bloodorrent.bencode.text(q, bloodorrent.bencode.need(q, 0, b"t")?)?)? == "AB"
+test "an IPv6 node's answer gives IPv6 peers" {
+    let s = sample()
+    take_nodes(mut s, [Contact { id: id_of(0x81), addr: at_v6(1, 6881) }])
+    s.sides[V6].nodes[0].state = .Asked
+    s.sides[V6].nodes[0].query = 7
+    let d = b"d1:rd2:id20:aaaaaaaaaaaaaaaaaaaa6:valuesl18:\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09\x1a\xe1ee1:t2:\x00\x071:y1:re"
+    let peers = on_answer(mut s, at_v6(1, 6881), d)?
+    assert peers.len() == 1 && peers[0] == at_v6(9, 6881)
+}
+
+test "queries are valid bencode, and ask for IPv6 nodes only if they can be used" {
+    let s = sample()
+    let q = get_peers(s, 0x4142)
+    assert bloodorrent.wire.same(q, b"d1:ad2:id20:\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x009:info_hash20:\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00e1:q9:get_peers2:roi1e1:t2:AB1:y1:qe")
+    s.sides[V6].fd = 5
+    let both = get_peers(s, 1)
+    assert bloodorrent.bencode.skip(both, 0)? == both.len() && both.len() == q.len() + WANT_BOTH.len()
+}
+
+test "a search goes on without IPv6 nodes that never answer" {
+    let s = sample()
+    take_nodes(mut s, [Contact { id: id_of(0x81), addr: at_v6(1, 6881) }])
+    s.sides[V6].begin(5)
+    assert !s.sides[V6].is_dead(100 * SECOND)
+    s.sides[V6].begun = 100 * SECOND
+    assert !s.sides[V6].is_dead(103 * SECOND) && s.sides[V6].is_dead(105 * SECOND)
+    // Switched off, or if nobody answered at all, it keeps what it knows for the next search.
+    s.sides[V6].fd = -1
+    s.sides[V6].finish(true)
+    assert s.sides[V6].nodes.len() == 1
+    s.sides[V6].fd = 5
+    s.sides[V6].finish(false)
+    assert s.sides[V6].nodes.len() == 1
+    s.sides[V6].fd = 5
+    s.sides[V6].finish(true)
+    assert s.sides[V6].nodes.is_empty()
 }

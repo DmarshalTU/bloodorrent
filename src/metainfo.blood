@@ -7,36 +7,120 @@ namespace bloodorrent.metainfo
 pub struct Invalid { why: str }
 
 /// One file, and where it starts in the torrent's single run of bytes.
-pub struct File { path: str, start: u64, len: u64 }
+pub struct File {
+    path: str
+    start: u64
+    len: u64
+    /// Zeros that make the next file start with a piece (BEP 47). Never on disk, and never shown.
+    pad: bool = false
+    /// The root of the file's hash tree (BEP 52), if the torrent has it.
+    root: Option<[u8; 32]> = .None
+}
 
 /// The info dictionary.
+///
+/// With v2 rules every piece belongs to one file. A file's last piece ends with the file, and the
+/// next file starts at the next whole `piece_len`, so there are gaps that no piece covers: use
+/// `count` and `size_of` instead of working them out from `total`.
 pub struct Info {
     name: str
     piece_len: u64
-    /// 20 bytes of SHA-1 for each piece.
+    /// For each piece 20 bytes of SHA-1, or 32 bytes from the hash trees with v2 rules.
     hashes: Vec<u8>
     files: Vec<File>
+    /// Bytes in all the pieces.
     total: u64
     private: bool
     /// The dictionary's own bytes, for peers that ask for them.
     raw: Vec<u8>
+    /// Whether v2 rules apply. A hybrid torrent has both descriptions, and is run as v1 unless
+    /// only its v2 hash is known.
+    v2: bool = false
+    /// With v2 rules, the length of each piece.
+    sizes: Vec<u32> = []
+    /// With v2 rules, the files whose piece hashes aren't known yet, in order. They aren't in the
+    /// info dictionary, so after a magnet link peers have to be asked for them.
+    missing: Vec<u64> = []
 }
 
 /// Where to find a torrent. `info` is empty for a magnet link until a peer sends it.
 pub struct Torrent {
+    /// What peers, trackers and the DHT know it by: the SHA-1 of the info dictionary, or the start
+    /// of its SHA-256 for a torrent that's v2 only.
     info_hash: [u8; 20]
+    /// The whole SHA-256, if it's a v2 or hybrid torrent and that's known.
+    hash2: Option<[u8; 32]> = .None
     name: str
     trackers: Vec<str>
+    /// Web servers that have the files (BEP 19).
+    web: Vec<str> = []
     peers: Vec<std.sys.SocketAddr>
+    /// The files that a magnet link chooses. None means all.
+    only: Vec<Range> = []
     info: Option<Info>
 }
 
 /// 16 KiB, the size peers ask for data in.
 pub const BLOCK: u64 = 16384
-const MAX_PIECE: u64 = 268_435_456
+pub const MAX_PIECE: u64 = 268_435_456
+/// A v2 info dictionary doesn't get longer with more pieces, so nothing else would limit them.
+const MAX_V2_PIECES: u64 = 2_097_152
+pub const MAX_FOLDERS: u64 = 48
+const MAX_PATH: u64 = 4096
+const MAX_LINKS: u64 = 1000
 
-/// The length of piece `p`: `piece_len`, except for a shorter last one.
-pub fn Info.size_of(i: Info, p: u64) -> u64 { std.num.min(i.piece_len, i.total - p * i.piece_len) }
+pub fn Info.count(i: Info) -> u64 { if i.v2 { i.sizes.len() } else { i.hashes.len() / 20 } }
+
+/// The length of piece `p`: `piece_len`, except for a shorter last one in the torrent, or in each
+/// file with v2 rules.
+pub fn Info.size_of(i: Info, p: u64) -> u64 { if i.v2 { i.sizes[p].to_u64() } else { std.num.min(i.piece_len, i.total - p * i.piece_len) } }
+
+/// The file holding offset `at`: the last one that starts at or before it.
+pub fn Info.file_at(i: Info, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = i.files.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if i.files[mid].start <= at { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// The files to show, as positions in `files`. Numbers of files count only these.
+pub fn Info.shown(i: Info) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for k in 0..i.files.len() { if !i.files[k].pad { list.push(k) } }
+    list
+}
+
+/// Bytes in the files, without the padding between them.
+pub fn Info.content(i: Info) -> u64 {
+    let n = i.total
+    for f in i.files { if f.pad { n -= f.len } }
+    n
+}
+
+/// How to tell if a piece is right. It can be used without the torrent's info.
+@derive(Copy)
+pub struct Check { v2: bool, height: u64, hash: [u8; 32] }
+
+pub fn Info.check(i: Info, p: u64) -> Check {
+    if !i.v2 {
+        let hash: [u8; 32] = [0; 32]
+        for k in 0..20 { hash[k] = i.hashes[p * 20 + k] }
+        return Check { v2: false, height: 0, hash }
+    }
+    let len = i.files[i.file_at(p * i.piece_len)].len
+    Check { v2: true, height: tree_height(len, i.piece_len), hash: bloodorrent.merkle.hash_in(i.hashes, p * 32) }
+}
+
+pub fn Check.fits(c: Check, data: [u8]) -> bool {
+    if c.v2 { bloodorrent.wire.same(bloodorrent.merkle.piece_root(data, c.height), c.hash) } else { bloodorrent.wire.same(std.crypto.sha1(data), c.hash[0..20]) }
+}
+
+/// The height of the hash tree of each piece in a file of `len` bytes. If the file fits in one
+/// piece, its tree is only as high as it has to be.
+pub fn tree_height(len: u64, piece_len: u64) -> u64 { bloodorrent.merkle.levels((std.num.min(len, piece_len) + BLOCK - 1) / BLOCK) }
 
 /// Reads a `.torrent` file.
 pub fn parse(d: [u8]) -> Torrent fails { Invalid } {
@@ -49,65 +133,376 @@ pub fn parse(d: [u8]) -> Torrent fails { Invalid } {
 priv fn read(d: [u8]) -> Torrent fails { Invalid, bloodorrent.bencode.Bad } {
     let at = bloodorrent.bencode.need(d, 0, b"info")?
     let raw = d[at..bloodorrent.bencode.skip(d, at)?]
-    let info = parse_info(raw)?
+    let layers = if bloodorrent.bencode.find(d, 0, b"piece layers")? is .Some(from) { d[from..bloodorrent.bencode.skip(d, from)?] } else { d[0..0] }
+    let info = parse_info(raw, layers)?
     let trackers: Vec<str> = []
     if bloodorrent.bencode.find(d, 0, b"announce-list")? is .Some(list) {
         for tier in bloodorrent.bencode.items(d, list)? {
-            for url in bloodorrent.bencode.items(d, tier)? { add_tracker(mut trackers, bloodorrent.bencode.text(d, url)?) }
+            for url in bloodorrent.bencode.items(d, tier)? { add_link(mut trackers, bloodorrent.bencode.text(d, url)?) }
         }
     }
     if bloodorrent.bencode.find(d, 0, b"announce")? is .Some(url) {
-        add_tracker(mut trackers, bloodorrent.bencode.text(d, url)?)
+        add_link(mut trackers, bloodorrent.bencode.text(d, url)?)
     }
-    Torrent { info_hash: std.crypto.sha1(raw), name: info.name.clone(), trackers, peers: [], info: .Some(info) }
+    let web: Vec<str> = []
+    if bloodorrent.bencode.find(d, 0, b"url-list")? is .Some(list) {
+        if list < d.len() && d[list] == 'l' {
+            for url in bloodorrent.bencode.items(d, list)? { add_web(mut web, bloodorrent.bencode.text(d, url)?) }
+        } else {
+            add_web(mut web, bloodorrent.bencode.text(d, list)?)
+        }
+    }
+    let hash2: Option<[u8; 32]> = if info.has_trees() { .Some(std.crypto.sha256(raw)) } else { .None }
+    let info_hash = if info.v2 && hash2 is .Some(h) { hash_at(h, 0) } else { std.crypto.sha1(raw) }
+    Torrent { info_hash, hash2, name: info.name.clone(), trackers, web, peers: [], info: .Some(info) }
 }
 
-priv fn add_tracker(mut trackers: Vec<str>, url: [u8]) {
+priv fn add_link(mut links: Vec<str>, url: [u8]) {
     let text = std.text.from_utf8_lossy(url)
-    if !text.is_empty() && !trackers.contains(text) { trackers.push(text) }
+    if !text.is_empty() && links.len() < MAX_LINKS && !links.contains(text) { links.push(text) }
 }
 
-/// Reads an info dictionary.
-pub fn parse_info(d: [u8]) -> Info fails { Invalid } {
-    try { read_info(d)? } catch {
+priv fn add_web(mut web: Vec<str>, url: [u8]) { if is_web(std.text.from_utf8_lossy(url)) { add_link(mut web, url) } }
+
+pub fn is_web(url: str) -> bool {
+    let scheme = url.split("://")[0].lower()
+    (scheme == "http" || scheme == "https") && url.len() > scheme.len() + 3
+}
+
+/// Whether the torrent has v2 hashes, even if v2 rules don't apply.
+priv fn Info.has_trees(i: Info) -> bool {
+    for f in i.files { if f.len > 0 && !f.pad { return f.root is .Some(_) } }
+    false
+}
+
+/// Reads an info dictionary. `layers` is what `.torrent` files have as `piece layers`, or empty.
+/// What it doesn't cover is left in `missing`.
+pub fn parse_info(d: [u8], layers: [u8]) -> Info fails { Invalid } { read_info_as(d, layers, false)? }
+
+/// Reads an info dictionary from a stranger, if it's the one that belongs to `info_hash`. The hash
+/// decides whether a hybrid runs as v1 or v2.
+pub fn info_for(info_hash: [u8], d: [u8], layers: [u8]) -> Option<Info> fails { Invalid } {
+    if bloodorrent.wire.same(std.crypto.sha1(d), info_hash) { return .Some(read_info_as(d, layers, false)?) }
+    let hash = std.crypto.sha256(d)
+    if bloodorrent.wire.same(hash[0..20], info_hash) { return .Some(read_info_as(d, layers, true)?) }
+    .None
+}
+
+priv fn read_info_as(d: [u8], layers: [u8], v2: bool) -> Info fails { Invalid } {
+    try { read_info(d, layers, v2)? } catch {
         bloodorrent.bencode.Bad { at } => fail Invalid { why: "the torrent's info is damaged (byte $at)" },
         e => fail e,
     }
 }
 
-priv fn read_info(d: [u8]) -> Info fails { Invalid, bloodorrent.bencode.Bad } {
+priv fn read_info(d: [u8], layers: [u8], as_v2: bool) -> Info fails { Invalid, bloodorrent.bencode.Bad } {
+    let version = if bloodorrent.bencode.find(d, 0, b"meta version")? is .Some(at) { bloodorrent.bencode.uint(d, at)? } else { 1 }
+    if version > 2 { fail Invalid { why: "the torrent is for a newer version of BitTorrent" } }
     let name = safe_name(bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"name")?)?)?
     let piece_len = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, 0, b"piece length")?)?
-    let .Some(pieces_at) = bloodorrent.bencode.find(d, 0, b"pieces")? else {
-        fail Invalid { why: "this is a v2-only torrent, which isn't supported" }
-    }
-    let hashes = bloodorrent.bencode.text(d, pieces_at)?.to_vec()
-    let files: Vec<File> = []
-    let total: u64 = 0
-    if bloodorrent.bencode.find(d, 0, b"files")? is .Some(list) {
-        for f in bloodorrent.bencode.items(d, list)? {
-            let len = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, f, b"length")?)?
-            let path = name.clone()
-            for part in bloodorrent.bencode.items(d, bloodorrent.bencode.need(d, f, b"path")?)? {
-                path.push("/")
-                path.push(safe_name(bloodorrent.bencode.text(d, part)?)?)
-            }
-            if path == name { fail Invalid { why: "a file has no name" } }
-            if len > std.i64.MAX.to_u64() - total { fail Invalid { why: "the torrent is too big" } }
-            files.push(File { path, start: total, len })
-            total += len
-        }
-    } else {
-        total = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, 0, b"length")?)?
-        files.push(File { path: name.clone(), start: 0, len: total })
-    }
     if piece_len == 0 || piece_len > MAX_PIECE { fail Invalid { why: "bad piece length $piece_len" } }
-    if total == 0 { fail Invalid { why: "the torrent is empty" } }
-    if hashes.len() % 20 != 0 || hashes.len() / 20 != (total - 1) / piece_len + 1 {
-        fail Invalid { why: "the number of piece hashes doesn't match the size" }
-    }
     let private = if bloodorrent.bencode.find(d, 0, b"private")? is .Some(at) { bloodorrent.bencode.uint(d, at)? == 1 } else { false }
-    Info { name, piece_len, hashes, files, total, private, raw: d.to_vec() }
+    let pieces = bloodorrent.bencode.find(d, 0, b"pieces")?
+    let i = Info { name, piece_len, hashes: [], files: [], total: 0, private, raw: d.to_vec(), v2: version == 2 && (as_v2 || pieces is .None) }
+    if version == 2 { read_trees(mut i, d)? }
+    if !i.v2 {
+        let .Some(at) = pieces else { fail Invalid { why: "the torrent has no piece hashes" } }
+        let trees = std.mem.replace(mut i.files, [])
+        read_files(mut i, d)?
+        if version == 2 { i.adopt_roots(trees)? }
+        i.hashes = bloodorrent.bencode.text(d, at)?.to_vec()
+        if i.total > 0 && (i.hashes.len() % 20 != 0 || i.hashes.len() / 20 != (i.total - 1) / piece_len + 1) {
+            fail Invalid { why: "the number of piece hashes doesn't match the size" }
+        }
+    }
+    if i.total == 0 { fail Invalid { why: "the torrent is empty" } }
+    if i.v2 { i.start_hashes() }
+    if version == 2 { i.read_layers(layers)? }
+    i
+}
+
+/// Reads the list of files that v1 and hybrid torrents have.
+priv fn read_files(mut i: Info, d: [u8]) fails { Invalid, bloodorrent.bencode.Bad } {
+    i.total = 0
+    let .Some(list) = bloodorrent.bencode.find(d, 0, b"files")? else {
+        i.total = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, 0, b"length")?)?
+        i.files.push(File { path: i.name.clone(), start: 0, len: i.total })
+        return
+    }
+    for f in bloodorrent.bencode.items(d, list)? {
+        let len = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, f, b"length")?)?
+        if len > std.i64.MAX.to_u64() - i.total { fail Invalid { why: "the torrent is too big" } }
+        let pad = is_pad(d, f)?
+        // The path of padding means nothing, and may be missing.
+        let path = if pad { "${i.name}/.pad/$len" } else { i.name.clone() }
+        if !pad {
+            for part in bloodorrent.bencode.items(d, bloodorrent.bencode.need(d, f, b"path")?)? { add_name(mut path, safe_name(bloodorrent.bencode.text(d, part)?)?)? }
+            if path == i.name { fail Invalid { why: "a file has no name" } }
+        }
+        i.files.push(File { path, start: i.total, len, pad })
+        i.total += len
+    }
+}
+
+/// Whether the file described at `at` is padding.
+priv fn is_pad(d: [u8], at: u64) -> bool fails { bloodorrent.bencode.Bad } {
+    let .Some(attr) = bloodorrent.bencode.find(d, at, b"attr")? else { return false }
+    std.bytes.count_byte(bloodorrent.bencode.text(d, attr)?, 'p') > 0
+}
+
+priv fn add_name(mut path: str, name: str) fails { Invalid } {
+    path.push("/")
+    path.push(name)
+    if path.len() > MAX_PATH { fail Invalid { why: "a file's path is too long" } }
+}
+
+// BitTorrent v2
+
+/// Where the walk through a file tree is.
+struct Walk {
+    /// Pieces so far.
+    pieces: u64
+    /// Whether a name had to be changed to be safe, so that it may now be another's too.
+    changed: bool
+}
+
+/// Reads the file tree that v2 and hybrid torrents have.
+priv fn read_trees(mut i: Info, d: [u8]) fails { Invalid, bloodorrent.bencode.Bad } {
+    if i.piece_len < BLOCK || i.piece_len & (i.piece_len - 1) != 0 { fail Invalid { why: "bad piece length ${i.piece_len}" } }
+    let at = bloodorrent.bencode.need(d, 0, b"file tree")?
+    let top = bloodorrent.bencode.pairs(d, at)?
+    // A lone file isn't in a folder.
+    let alone = top.len() == 1 && is_file(d, top[0].1) && bloodorrent.bencode.find(d, 0, b"files")? is .None
+    let w = Walk { pieces: 0, changed: false }
+    read_folder(mut i, d, at, if alone { "" } else { i.name.clone() }, 0, mut w)?
+    if w.changed {
+        let paths: Vec<str> = []
+        for f in i.files { paths.push(f.path.clone()) }
+        paths.sort()
+        for k in 1..paths.len() { if paths[k] == paths[k - 1] { fail Invalid { why: "two files have the name \"${paths[k]}\"" } } }
+    }
+}
+
+/// A file is a dictionary with nothing but an empty key.
+priv fn is_file(d: [u8], at: u64) -> bool { at + 3 <= d.len() && bloodorrent.wire.same(d[at..at + 3], b"d0:") }
+
+priv fn read_folder(mut i: Info, d: [u8], at: u64, folder: str, depth: u64, mut w: Walk) fails { Invalid, bloodorrent.bencode.Bad } {
+    if depth > MAX_FOLDERS { fail Invalid { why: "the torrent has too many folders in each other" } }
+    let last: u64 = 0
+    for (key, value) in bloodorrent.bencode.pairs(d, at)? {
+        let raw = bloodorrent.bencode.text(d, key)?
+        // Sorted keys can't be there twice. An empty one is only allowed inside a file.
+        if last != 0 && !(std.bytes.cmp(bloodorrent.bencode.text(d, last)?, raw) is .Less) { fail Invalid { why: "the torrent's file names are out of order" } }
+        last = key
+        let name = safe_name(raw)?
+        if !bloodorrent.wire.same(name, raw) { w.changed = true }
+        let path = folder.clone()
+        if path.is_empty() { path = name } else { add_name(mut path, name)? }
+        if !is_file(d, value) { read_folder(mut i, d, value, path, depth + 1, mut w)?; continue }
+        let inside = bloodorrent.bencode.pairs(d, value)?
+        if inside.len() != 1 || is_pad(d, inside[0].1)? { fail Invalid { why: "\"$path\" is not a proper file" } }
+        let len = bloodorrent.bencode.uint(d, bloodorrent.bencode.need(d, inside[0].1, b"length")?)?
+        let count = if len == 0 { 0 } else { (len - 1) / i.piece_len + 1 }
+        if count > MAX_V2_PIECES - w.pieces { fail Invalid { why: "the torrent has too many pieces" } }
+        let root: Option<[u8; 32]> = .None
+        if len > 0 {
+            let hash = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, inside[0].1, b"pieces root")?)?
+            if hash.len() != 32 { fail Invalid { why: "a file's hash has the wrong length" } }
+            root = .Some(bloodorrent.merkle.hash_in(hash, 0))
+        }
+        i.files.push(File { path, start: w.pieces * i.piece_len, len, root })
+        i.total += len
+        w.pieces += count
+    }
+}
+
+/// Takes the roots from a hybrid's file tree, which has to describe the same files.
+priv fn Info.adopt_roots(mut i: Info, trees: Vec<File>) fails { Invalid } {
+    let next: u64 = 0
+    for k in 0..i.files.len() {
+        if i.files[k].pad { continue }
+        if next == trees.len() || trees[next].path != i.files[k].path || trees[next].len != i.files[k].len {
+            fail Invalid { why: "the torrent lists its files twice, and the lists don't agree" }
+        }
+        i.files[k].root = trees[next].root
+        next += 1
+    }
+    if next != trees.len() { fail Invalid { why: "the torrent lists its files twice, and the lists don't agree" } }
+}
+
+/// Lays out the pieces, and fills in the hashes that the roots give: a file that fits in one
+/// piece has no others.
+priv fn Info.start_hashes(mut i: Info) {
+    i.lay_pieces()
+    i.hashes = Vec.zeroed_u8(i.sizes.len() * 32)
+    for k in 0..i.files.len() {
+        if i.files[k].len > i.piece_len { i.missing.push(k); continue }
+        let at = i.files[k].start / i.piece_len * 32
+        if i.files[k].root is .Some(root) { for b in 0..32 { i.hashes[at + b] = root[b] } }
+    }
+}
+
+/// Works out the length of each piece with v2 rules.
+pub fn Info.lay_pieces(mut i: Info) {
+    i.sizes.clear()
+    for k in 0..i.files.len() {
+        let left = i.files[k].len
+        while left > 0 {
+            let n = std.num.min(left, i.piece_len)
+            i.sizes.push(n.to_u32())
+            left -= n
+        }
+    }
+}
+
+/// Takes the piece hashes from `layers`. Wrong ones mean that the torrent is damaged.
+priv fn Info.read_layers(mut i: Info, layers: [u8]) fails { Invalid, bloodorrent.bencode.Bad } {
+    if layers.len() == 0 { return }
+    let waiting: Vec<u64> = []
+    for k in 0..i.files.len() { if i.files[k].root is .Some(_) && i.files[k].len > i.piece_len { waiting.push(k) } }
+    sort_by_root(mut waiting, i.files)
+    let done: Vec<bool> = Vec.filled(waiting.len(), false)
+    for (key, value) in bloodorrent.bencode.pairs(layers, 0)? {
+        let root = bloodorrent.bencode.text(layers, key)?
+        if root.len() != 32 { continue }
+        let layer = bloodorrent.bencode.text(layers, value)?
+        let hash = bloodorrent.merkle.hash_in(root, 0)
+        // Files with the same contents share a layer.
+        for k in first_with_root(waiting, i.files, hash)..waiting.len() {
+            if done[k] { break }
+            let .Some(own) = i.files[waiting[k]].root else { break }
+            if !bloodorrent.wire.same(own, hash) { break }
+            if !i.fits(waiting[k], layer) { fail Invalid { why: "the hashes of \"${i.files[waiting[k]].path}\" are wrong" } }
+            i.put_layer(waiting[k], layer)
+            done[k] = true
+        }
+    }
+    if !i.v2 { return }
+    i.missing.clear()
+    for k in 0..waiting.len() { if !done[k] { i.missing.push(waiting[k]) } }
+    i.missing.sort()
+}
+
+/// Sorts positions in `files` by the roots of those files, which they must all have.
+pub fn sort_by_root(mut list: Vec<u64>, files: Vec<File>) {
+    list.sort_by { a, b => match (files[a].root, files[b].root) { (.Some(x), .Some(y)) => std.bytes.cmp(x, y), _ => .Equal } }
+}
+
+/// The place in a list sorted by `sort_by_root` where files with this root start, or would.
+pub fn first_with_root(list: Vec<u64>, files: Vec<File>, root: [u8; 32]) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let before = if files[list[mid]].root is .Some(x) { std.bytes.cmp(x, root) is .Less } else { true }
+        if before { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Whether `layer` has the right piece hashes for a file longer than a piece.
+priv fn Info.fits(i: Info, file: u64, layer: [u8]) -> bool {
+    let .Some(root) = i.files[file].root else { return false }
+    layer.len() == ((i.files[file].len - 1) / i.piece_len + 1) * 32 && bloodorrent.wire.same(bloodorrent.merkle.layer_root(layer, i.piece_height()), root)
+}
+
+priv fn Info.piece_height(i: Info) -> u64 { bloodorrent.merkle.levels(i.piece_len / BLOCK) }
+
+priv fn Info.put_layer(mut i: Info, file: u64, layer: [u8]) {
+    if !i.v2 { return }
+    let at = i.files[file].start / i.piece_len * 32
+    let room = i.hashes.slice_mut(at, at + layer.len())
+    let _ = room.copy_from(layer)
+}
+
+/// Takes all the piece hashes of a file in `missing`. False, and nothing changes, if they're wrong.
+pub fn Info.add_layer(mut i: Info, file: u64, layer: [u8]) -> bool {
+    if !i.missing.contains(file) || !i.fits(file, layer) { return false }
+    i.put_layer(file, layer)
+    i.missing.retain { k => k != file }
+    true
+}
+
+/// What to ask peers for to get the hashes that are still missing, `most` requests at most.
+pub fn Info.asks(i: Info, most: u64) -> Vec<bloodorrent.wire.HashRange> {
+    let list: Vec<bloodorrent.wire.HashRange> = []
+    for k in i.missing {
+        let .Some(root) = i.files[k].root else { continue }
+        let (count, up) = i.layer_shape(k)
+        let len = std.num.min(1u64 << up, bloodorrent.merkle.MAX_ASK)
+        let index: u64 = 0
+        while index < count {
+            if list.len() >= most { return list }
+            if !i.has_hash(i.files[k].start / i.piece_len + index) { list.push(bloodorrent.wire.HashRange { root, base: i.piece_height(), index, len, proofs: up - 1 }) }
+            index += len
+        }
+    }
+    list
+}
+
+/// How many pieces a file has, and how many levels are above their hashes.
+priv fn Info.layer_shape(i: Info, file: u64) -> (u64, u64) {
+    let count = (i.files[file].len - 1) / i.piece_len + 1
+    (count, bloodorrent.merkle.levels(count))
+}
+
+/// Whether the hash of piece `p` is known. No real hash is all zeros.
+pub fn Info.has_hash(i: Info, p: u64) -> bool {
+    if !i.v2 { return true }
+    for b in i.hashes.view_of()[p * 32..p * 32 + 32] { if b != 0 { return true } }
+    false
+}
+
+/// Takes a peer's answer to one of `asks`. False if it's wrong or wasn't asked for. Once a file has
+/// all its hashes, it's no longer in `missing`.
+pub fn Info.take_hashes(mut i: Info, r: bloodorrent.wire.HashRange, hashes: [u8]) -> bool {
+    let filled: Vec<u64> = []
+    let known = false
+    for k in i.missing {
+        let .Some(root) = i.files[k].root else { continue }
+        if !bloodorrent.wire.same(root, r.root) { continue }
+        let (count, up) = i.layer_shape(k)
+        // Only what `asks` gives, as it looks for gaps in the same steps.
+        if r.base != i.piece_height() || r.len != std.num.min(1u64 << up, bloodorrent.merkle.MAX_ASK) || r.index >= count { continue }
+        if !known && !bloodorrent.merkle.proves(r, up, hashes) { return false }
+        known = true
+        let first = i.files[k].start / i.piece_len
+        let n = std.num.min(r.len, count - r.index)
+        let at = (first + r.index) * 32
+        let room = i.hashes.slice_mut(at, at + n * 32)
+        let _ = room.copy_from(hashes[0..n * 32])
+        let full = true
+        let index: u64 = 0
+        while index < count && full {
+            full = i.has_hash(first + index)
+            index += r.len
+        }
+        if full { filled.push(k) }
+    }
+    if !filled.is_empty() { i.missing.retain { k => !filled.contains(k) } }
+    known
+}
+
+/// The known piece hashes as `piece layers`, to keep next to the info dictionary or to put in a
+/// `.torrent` file. `parse_info` takes them back.
+pub fn Info.layers(i: Info) -> std.bytes.Bytes {
+    let list: Vec<u64> = []
+    if i.v2 { for k in 0..i.files.len() { if i.files[k].len > i.piece_len && !i.missing.contains(k) { list.push(k) } } }
+    sort_by_root(mut list, i.files)
+    let out = std.bytes.Bytes.new()
+    out.push_byte('d')
+    for n in 0..list.len() {
+        let .Some(root) = i.files[list[n]].root else { continue }
+        if n > 0 && first_with_root(list, i.files, root) != n { continue }
+        let at = i.files[list[n]].start / i.piece_len * 32
+        let len = i.layer_shape(list[n]).0 * 32
+        out.push_str("32:")
+        out.push_bytes(root)
+        out.push_str("$len:")
+        out.push_bytes(i.hashes.view_of()[at..at + len])
+    }
+    out.push_byte('e')
+    out
 }
 
 /// A name from a torrent as one path part. A torrent comes from a stranger, so a name that
@@ -154,7 +549,10 @@ test "a name can't leave the folder on Windows" {
     for raw in ["", ".", "..", "a/b"] { assert (try safe_name_on(true, raw)) is .Err(_) }
 }
 
-/// Files `first` to `last`, counted from 1.
+/// No torrent has this many files.
+const MAX_FILE_NUMBER: u64 = 100_000_000
+
+/// Files `first` to `last`, counted from 1, padding left out.
 @derive(Copy, Eq, Show)
 pub struct Range { first: u64, last: u64 }
 
@@ -165,25 +563,27 @@ pub fn parse_ranges(text: str) -> Vec<Range> fails { Invalid } {
         let ends = part.split("-")
         let first = std.num.parse_u64(ends[0].trim()) ?? 0
         let last = if ends.len() == 1 { first } else { std.num.parse_u64(ends[1].trim()) ?? 0 }
-        if first == 0 || last < first || ends.len() > 2 { fail Invalid { why: "\"$text\" isn't a list of file numbers such as 1,3-5" } }
+        if first == 0 || last < first || last > MAX_FILE_NUMBER || ends.len() > 2 { fail Invalid { why: "\"$text\" isn't a list of file numbers such as 1,3-5" } }
         found.push(Range { first, last })
     }
     found
 }
 
-/// Which files `only` chooses. No ranges choose all.
+/// Which of `files` are chosen by `only`. No ranges choose all. Padding is never chosen.
 pub fn Info.choose(i: Info, only: Vec<Range>) -> Vec<bool> fails { Invalid } {
-    let wanted: Vec<bool> = Vec.filled(i.files.len(), only.is_empty())
+    let wanted: Vec<bool> = Vec.filled(i.files.len(), false)
+    let shown = i.shown()
+    if only.is_empty() { for k in shown { wanted[k] = true } }
     for r in only {
-        if r.last > i.files.len() { fail Invalid { why: "there's no file ${r.last}: the torrent has ${i.files.len()}" } }
-        for k in r.first - 1..r.last { wanted[k] = true }
+        if r.last > shown.len() { fail Invalid { why: "there's no file ${r.last}: the torrent has ${shown.len()}" } }
+        for n in r.first - 1..r.last { wanted[shown[n]] = true }
     }
     wanted
 }
 
 /// Which pieces hold a part of a wanted file.
 pub fn Info.pieces_for(i: Info, wanted: Vec<bool>) -> Vec<bool> {
-    let pieces: Vec<bool> = Vec.filled(i.hashes.len() / 20, false)
+    let pieces: Vec<bool> = Vec.filled(i.count(), false)
     for k in 0..i.files.len() {
         let f = i.files.view_of()[k..k + 1]
         if !wanted[k] || f[0].len == 0 { continue }
@@ -196,28 +596,89 @@ pub fn Info.pieces_for(i: Info, wanted: Vec<bool>) -> Vec<bool> {
 pub fn parse_magnet(link: str) -> Torrent fails { Invalid } {
     if !link.starts_with("magnet:?") { fail Invalid { why: "not a magnet link" } }
     let hash: Option<[u8; 20]> = .None
+    let hash2: Option<[u8; 32]> = .None
     let name = ""
     let trackers: Vec<str> = []
+    let web: Vec<str> = []
     let peers: Vec<std.sys.SocketAddr> = []
+    let only: Vec<Range> = []
     let query = link[8..].clone()
     for part in query.split("&") {
         let eq = part.find("=") ?? continue
         let key = part[..eq]
         let value = ""
         std.enc.push_percent_decode_form_lossy(mut value, part[eq + 1..])
-        if key == "xt" && value.starts_with("urn:btih:") {
+        let is_hash = key == "xt" || key.starts_with("xt.")
+        if is_hash && value.starts_with("urn:btih:") {
             hash = .Some(parse_hash(value[9..])?)
+        } else if is_hash && value.starts_with("urn:btmh:") {
+            hash2 = .Some(parse_hash2(value[9..])?)
         } else if key == "dn" {
             name = value
         } else if key == "tr" || key.starts_with("tr.") {
-            add_tracker(mut trackers, value)
+            add_link(mut trackers, value)
+        } else if key == "ws" {
+            add_web(mut web, value)
         } else if key == "x.pe" {
-            if (try std.sys.SocketAddr.parse(value)).ok() is .Some(addr) { peers.push(addr) }
+            if peers.len() < MAX_LINKS { if (try std.sys.SocketAddr.parse(value)).ok() is .Some(addr) { peers.push(addr) } }
+        } else if key == "so" && !value.is_empty() {
+            only = parse_select_only(value)?
         }
     }
-    let .Some(info_hash) = hash else { fail Invalid { why: "the magnet link has no BitTorrent v1 hash (xt=urn:btih:...)" } }
+    // With both, it's a hybrid, which runs as v1.
+    let info_hash = if hash is .Some(h) { h } else if hash2 is .Some(h) { hash_at(h, 0) } else {
+        fail Invalid { why: "the magnet link has no BitTorrent hash (xt=urn:btih:... or xt=urn:btmh:...)" }
+    }
     if name.is_empty() { name = hex(info_hash) }
-    Torrent { info_hash, name, trackers, peers, info: .None }
+    Torrent { info_hash, hash2, name, trackers, web, peers, only, info: .None }
+}
+
+/// File numbers as magnet links have them (BEP 53), such as `0,2,4-6`: counted from 0.
+priv fn parse_select_only(text: str) -> Vec<Range> fails { Invalid } {
+    let found: Vec<Range> = []
+    for part in text.split(",") {
+        let ends = part.split("-")
+        let first = std.num.parse_u64(ends[0]) ?? std.u64.MAX
+        let last = if ends.len() == 1 { first } else { std.num.parse_u64(ends[1]) ?? std.u64.MAX }
+        if last >= MAX_FILE_NUMBER || first > last || ends.len() > 2 { fail Invalid { why: "the magnet link's choice of files \"$text\" can't be read" } }
+        found.push(Range { first: first + 1, last: last + 1 })
+    }
+    found
+}
+
+/// A magnet link for a torrent, with its choice of files. Clear `only` first to share all of it.
+pub fn magnet(t: Torrent) -> str {
+    let hash2 = t.hash2
+    if t.info is .Some(i) { if hash2 is .None && i.has_trees() { hash2 = .Some(std.crypto.sha256(i.raw)) } }
+    let xt = "xt=urn:btih:${hex(t.info_hash)}"
+    if hash2 is .Some(h) {
+        let id = "xt=urn:btmh:1220${hex(h)}"
+        xt = if bloodorrent.wire.same(h[0..20], t.info_hash) { id } else { "$xt&$id" }
+    }
+    let link = "magnet:?$xt"
+    if t.name != hex(t.info_hash) { push_part(mut link, "dn", t.name) }
+    for url in t.trackers { push_part(mut link, "tr", url) }
+    for url in t.web { push_part(mut link, "ws", url) }
+    for a in t.peers { link.push("&x.pe=${a.text()}") }
+    for i in 0..t.only.len() {
+        let r = t.only[i]
+        link.push(if i == 0 { "&so=" } else { "," })
+        link.push(if r.first == r.last { "${r.first - 1}" } else { "${r.first - 1}-${r.last - 1}" })
+    }
+    link
+}
+
+priv fn push_part(mut link: str, key: str, value: str) {
+    link.push("&$key=")
+    std.enc.push_percent(mut link, value, .Component)
+}
+
+/// A v2 hash in a magnet link: 0x12 for SHA-256, 0x20 for its length, and the 32 bytes.
+priv fn parse_hash2(s: str) -> [u8; 32] fails { Invalid } {
+    let raw = std.bytes.Bytes.new()
+    try { let _ = raw.push_hex_decoded(s)? } catch { std.Malformed { .. } => raw.clear() }
+    if raw.len() != 34 || raw.byte(0) != 0x12 || raw.byte(1) != 0x20 { fail Invalid { why: "bad v2 info hash \"$s\"" } }
+    bloodorrent.merkle.hash_in(raw, 2)
 }
 
 /// An info hash as 40 hex digits or 32 base32 characters.
@@ -289,4 +750,164 @@ test "reads magnet links" {
     assert hex(same.info_hash) == "c12fe1c06bba254a9dc9f519b335aa7c1367a88a"
     assert (try parse_magnet("magnet:?dn=x")).is_err()
     assert (try parse_magnet("magnet:?xt=urn:btih:zz")).is_err()
+}
+
+/// A folder `t` with `a`: 40000 times "a", `b/c`: empty, `b/d`: 32768 times "d", and `z`: 5 times
+/// "z", in 32 KiB pieces. libtorrent 2.1.3 made these, the second one with padding at the end too.
+const V2_ONLY: str = "ZDQ6aW5mb2Q5OmZpbGUgdHJlZWQxOmFkMDpkNjpsZW5ndGhpNDAwMDBlMTE6cGllY2VzIHJvb3QzMjoiUQZWRFbtM7Aswi6db1AU/Z9MU4O+5mBeB2ZKRNJg6mVlMTpiZDE6Y2QwOmQ2Omxlbmd0aGkwZWVlMTpkZDA6ZDY6bGVuZ3RoaTMyNzY4ZTExOnBpZWNlcyByb290MzI6/0Ff52LTqoj5p9wlUrnTPxPMCc767BgrWoqtZ591+EZlZWUxOnpkMDpkNjpsZW5ndGhpNWUxMTpwaWVjZXMgcm9vdDMyOmilXlseQ8Z/TvNAZahsTFg/Uyro482n42zHm2EYAqwHZWVlMTI6bWV0YSB2ZXJzaW9uaTJlNDpuYW1lMTp0MTI6cGllY2UgbGVuZ3RoaTMyNzY4ZWUxMjpwaWVjZSBsYXllcnNkMzI6IlEGVkRW7TOwLMIunW9QFP2fTFODvuZgXgdmSkTSYOo2NDo2Pa6QWu/Je3+FUMtZsjK7H3aF7YXGKbHm+FU7kM6bONNL896zrun5nXEVGCIXQt6pjlQbp8BYVfgioW6CDZONZWU="
+const HYBRID: str = "ZDQ6aW5mb2Q5OmZpbGUgdHJlZWQxOmFkMDpkNjpsZW5ndGhpNDAwMDBlMTE6cGllY2VzIHJvb3QzMjoiUQZWRFbtM7Aswi6db1AU/Z9MU4O+5mBeB2ZKRNJg6mVlMTpiZDE6Y2QwOmQ2Omxlbmd0aGkwZWVlMTpkZDA6ZDY6bGVuZ3RoaTMyNzY4ZTExOnBpZWNlcyByb290MzI6/0Ff52LTqoj5p9wlUrnTPxPMCc767BgrWoqtZ591+EZlZWUxOnpkMDpkNjpsZW5ndGhpNWUxMTpwaWVjZXMgcm9vdDMyOmilXlseQ8Z/TvNAZahsTFg/Uyro482n42zHm2EYAqwHZWVlNTpmaWxlc2xkNjpsZW5ndGhpNDAwMDBlNDpwYXRobDE6YWVlZDQ6YXR0cjE6cDY6bGVuZ3RoaTI1NTM2ZTQ6cGF0aGw0Oi5wYWQ1OjI1NTM2ZWVkNjpsZW5ndGhpMGU0OnBhdGhsMTpiMTpjZWVkNjpsZW5ndGhpMzI3NjhlNDpwYXRobDE6YjE6ZGVlZDY6bGVuZ3RoaTVlNDpwYXRobDE6emVlZDQ6YXR0cjE6cDY6bGVuZ3RoaTMyNzYzZTQ6cGF0aGw0Oi5wYWQ1OjMyNzYzZWVlMTI6bWV0YSB2ZXJzaW9uaTJlNDpuYW1lMTp0MTI6cGllY2UgbGVuZ3RoaTMyNzY4ZTY6cGllY2VzODA6lLCoBwfqXa7pCT7+nZQzUzxM5IKgduFbxB5xn6i9YILxtQGDdyNxzMfVALPA0kmtCGVB06t0YRWaD3iOwX71JZWSqaUzv6Kfv2Bvu+SUGTplMTI6cGllY2UgbGF5ZXJzZDMyOiJRBlZEVu0zsCzCLp1vUBT9n0xTg77mYF4HZkpE0mDqNjQ6Nj2ukFrvyXt/hVDLWbIyux92he2Fximx5vhVO5DOmzjTS/Pes67p+Z1xFRgiF0LeqY5UG6fAWFX4IqFugg2TjWVl"
+
+priv fn sample(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(text, .Standard)? }
+
+/// The files of the two samples, without padding.
+priv fn sample_piece(p: u64) -> Vec<u8> {
+    match p { 0 => Vec.filled(32768, 'a'), 1 => Vec.filled(40000 - 32768, 'a'), 2 => Vec.filled(32768, 'd'), _ => Vec.filled(5, 'z') }
+}
+
+test "reads a v2 torrent" {
+    let t = parse(sample(V2_ONLY)?)?
+    let .Some(i) = t.info else { fail Invalid { why: "no info" } }
+    let .Some(full) = t.hash2 else { fail Invalid { why: "no v2 hash" } }
+    assert hex(full) == "23643d4801d8d142d8eb1049f8371e5748d059da7daead0f4b9d99adc7cd4172" && same_start(full, t.info_hash)
+    assert i.v2 && i.count() == 4 && i.total == 72773 && i.missing.is_empty() && i.content() == i.total
+    let list = ""
+    for f in i.files { list.push("${f.path} ${f.start} ${f.len} ") }
+    assert list == "t/a 0 40000 t/b/c 65536 0 t/b/d 65536 32768 t/z 98304 5 "
+    for p in 0..4 {
+        let data = sample_piece(p)
+        assert i.size_of(p) == data.len() && i.check(p).fits(data)
+        data[0] = 0
+        assert !i.check(p).fits(data)
+    }
+    assert i.pieces_for(i.choose([Range { first: 1, last: 2 }])?) == [true, true, false, false]
+    assert i.pieces_for(i.choose([Range { first: 4, last: 4 }])?) == [false, false, false, true]
+}
+
+priv fn same_start(long: [u8], short: [u8]) -> bool { bloodorrent.wire.same(long[..short.len()], short) }
+
+test "a hybrid torrent runs as v1, unless only its v2 hash is known" {
+    let t = parse(sample(HYBRID)?)?
+    let .Some(i) = t.info else { fail Invalid { why: "no info" } }
+    let .Some(full) = t.hash2 else { fail Invalid { why: "no v2 hash" } }
+    assert hex(t.info_hash) == "d6a65c30c92121a9709a155633ed6397dad1df07"
+    assert hex(full) == "34c18980a410e5c39da4bb7799a25835726102a0f353c81c05d8ef9d453b3084"
+    assert !i.v2 && i.count() == 4 && i.total == 4 * 32768 && i.content() == 72773 && i.shown() == [0, 2, 3, 4]
+    assert i.files[0].root is .Some(_) && i.files[1].pad && i.files[1].root is .None
+    assert i.choose([Range { first: 2, last: 4 }])? == [false, false, true, true, true, false]
+    assert (try i.choose([Range { first: 5, last: 5 }])).is_err()
+    let last = sample_piece(3)
+    last.resize_u8(32768, 0)
+    assert i.size_of(3) == 32768 && i.check(3).fits(last)
+    let .Some(two) = info_for(full[0..20], i.raw, b"")? else { fail Invalid { why: "not found" } }
+    assert two.v2 && two.count() == 4 && two.size_of(3) == 5 && two.files.len() == 4 && two.missing == [0]
+    assert info_for(b"01234567890123456789", i.raw, b"")? is .None
+    // Both descriptions have to be of the same files.
+    for (from, to) in [("4:pathl1:aee", "4:pathl1:xee"), ("6:lengthi5e4", "6:lengthi6e4"), ("d4:attr1:p6:lengthi25536e", "d4:attr1:x6:lengthi25536e")] {
+        let d = replace(sample(HYBRID)?, from, to)
+        assert (try parse(d)).is_err()
+    }
+}
+
+/// Changes the first `from` to `to`, which is as long.
+priv fn replace(move d: Vec<u8>, from: str, to: str) -> Vec<u8> {
+    let at: u64 = 0
+    while !bloodorrent.wire.same(d.view_of()[at..at + from.len()], from) { at += 1 }
+    for i in 0..to.len() { d[at + i] = to.byte(i) }
+    d
+}
+
+test "refuses wrong piece layers, and asks for missing ones" {
+    // The last byte of the layer is followed by two dictionaries' ends.
+    let bad = sample(V2_ONLY)?
+    let end = bad.len() - 3
+    bad[end] = bad[end] ^ 1
+    assert (try parse(bad)).is_err()
+
+    let .Some(whole) = parse(sample(V2_ONLY)?)?.info else { fail Invalid { why: "no info" } }
+    let i = parse_info(whole.raw, b"")?
+    assert i.missing == [0] && !i.has_hash(0) && i.has_hash(2)
+    let asks = i.asks(10)
+    assert asks.len() == 1 && asks[0].base == 1 && asks[0].index == 0 && asks[0].len == 2
+    let layer = whole.hashes.view_of()[0..64].to_vec()
+    assert !i.take_hashes(asks[0], layer.view_of()[0..32]) && !i.add_layer(1, layer) && !i.add_layer(0, layer.view_of()[0..32])
+    let odd = i.clone()
+    assert odd.add_layer(0, layer) && odd.missing.is_empty() && odd.hashes == whole.hashes
+    assert i.take_hashes(asks[0], layer) && i.missing.is_empty() && i.hashes == whole.hashes && i.asks(10).is_empty()
+    assert !i.take_hashes(asks[0], layer)
+    // Kept layers are taken back.
+    assert parse_info(whole.raw, whole.layers())?.hashes == whole.hashes
+}
+
+/// An info dictionary around a file tree.
+priv fn tree(files: str) -> str { "d9:file tree${files}12:meta versioni2e4:name1:n12:piece lengthi16384ee" }
+const LEAF: str = "d0:d6:lengthi1e11:pieces root32:01234567890123456789012345678901ee"
+
+priv fn why_not(d: str) -> str { try { let _ = parse_info(d, b"")?; "" } catch { Invalid { why } => why.clone() } }
+
+test "refuses hostile file trees" {
+    assert why_not(tree("d1:a${LEAF}1:bd1:c${LEAF}ee")) == ""
+    // A lone file is its own torrent, even if it's called something else.
+    assert parse_info(tree("d1:a${LEAF}e"), b"")?.files[0].path == "a"
+    assert parse_info(tree("d1:ad1:b${LEAF}ee"), b"")?.files[0].path == "n/a/b"
+    for bad in [
+        // Unsafe, repeated and unsorted names, and files with no name.
+        "d2:..${LEAF}e", "d1:.d1:a${LEAF}ee", "d3:a/b${LEAF}e", "d1:a${LEAF}1:a${LEAF}e", "d1:b${LEAF}1:a${LEAF}e", LEAF, "d1:ad0:${LEAF}ee",
+        // A file that's a folder too, padding, no length, no root, a short root, no files.
+        "d1:a${LEAF[..LEAF.len() - 1]}1:b${LEAF}ee", "d1:ad0:d4:attr1:p6:lengthi1e11:pieces root32:01234567890123456789012345678901eee",
+        "d1:ad0:deee", "d1:ad0:d6:lengthi1eeee", "d1:ad0:d6:lengthi1e11:pieces root1:0eee", "de", "d1:ade1:bdee", "d1:ai1ee", "i1e",
+        // More pieces than anyone could have.
+        "d1:ad0:d6:lengthi900000000000000000e11:pieces root32:01234567890123456789012345678901eee",
+    ] { assert why_not(tree(bad)) != "" }
+    let deep = "d1:a".repeat(60)
+    assert why_not(tree("$deep${LEAF}${"e".repeat(60)}")) != ""
+    assert why_not(tree("${"d1:a".repeat(40)}${LEAF}${"e".repeat(40)}")) == ""
+    // Names that only become the same once they're safe.
+    let twice = std.bytes.Bytes.new()
+    twice.push_str("d9:file treed1:")
+    twice.push_byte(0xfe)
+    twice.push_str("${LEAF}1:")
+    twice.push_byte(0xff)
+    twice.push_str("${LEAF}e12:meta versioni2e4:name1:n12:piece lengthi16384ee")
+    assert (try parse_info(twice, b"")).is_err()
+    assert why_not(tree("d1:a${LEAF}e").replace("versioni2e", "versioni3e")).contains("newer")
+    for n in ["8192", "20000", "0"] { assert why_not(tree("d1:a${LEAF}e").replace("16384", n)) != "" }
+}
+
+test "damaged torrents never do worse than fail" {
+    let good: u64 = 0
+    for text in [V2_ONLY, HYBRID] {
+        let d = sample(text)?
+        for at in 0..d.len() {
+            let _ = (try parse(d.view_of()[..at])).ok()
+            let old = d[at]
+            for new in [0u8, '0', '9', 'e', 'd', 'i', ':', 255] {
+                d[at] = new
+                if (try parse(d)).ok() is .Some(t) { if t.info is .Some(i) { for p in 0..i.count() { good += i.size_of(p) } } }
+            }
+            d[at] = old
+        }
+    }
+    assert good > 0 && (try parse(TWO_FILES.replace("0123456789ee", "0123456789e8:url-list"))).is_err()
+}
+
+test "padding and web seeds are read from v1 torrents" {
+    let t = parse("d4:infod5:filesld6:lengthi5e4:pathl1:aeed4:attr2:xp6:lengthi3eed6:lengthi4e4:pathl1:beee4:name3:dir12:piece lengthi8e6:pieces40:0123456789012345678901234567890123456789e8:url-listl10:http://a/b10:http://a/b9:ftp://a/b11:HTTPS://a/bee")?
+    let .Some(i) = t.info else { fail Invalid { why: "no info" } }
+    assert i.files.len() == 3 && i.files[1].pad && i.files[2].start == 8 && i.content() == 9
+    assert t.web == ["http://a/b", "HTTPS://a/b"]
+    assert parse(TWO_FILES.replace("0123456789ee", "0123456789e8:url-list8:http://ae"))?.web == ["http://a"]
+}
+
+test "magnet links read back" {
+    let both = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&xt=urn:btmh:1220${"ab".repeat(32)}&dn=A%20%26%20B%C3%A9&tr=udp%3A%2F%2Ft%3A80&tr=http%3A%2F%2Fu%2F%3Fa%3Db&ws=http%3A%2F%2Fw%2F&x.pe=10.0.0.1:1&so=0,3-5"
+    let t = parse_magnet(both)?
+    assert hex(t.info_hash) == "c12fe1c06bba254a9dc9f519b335aa7c1367a88a" && t.hash2 is .Some(_) && t.name == "A & B\u{e9}"
+    assert t.only == [Range { first: 1, last: 1 }, Range { first: 4, last: 6 }] && t.web == ["http://w/"]
+    assert magnet(t) == both
+    let v2 = "magnet:?xt=urn:btmh:1220${"ab".repeat(32)}"
+    let u = parse_magnet(v2)?
+    assert hex(u.info_hash) == "ab".repeat(20) && magnet(u) == v2
+    assert magnet(parse(sample(V2_ONLY)?)?) == "magnet:?xt=urn:btmh:122023643d4801d8d142d8eb1049f8371e5748d059da7daead0f4b9d99adc7cd4172&dn=t"
+    for bad in ["1220ab", "1120${"ab".repeat(32)}", "zz20${"ab".repeat(32)}"] { assert (try parse_magnet("magnet:?xt=urn:btmh:$bad")).is_err() }
+    for bad in ["x", "3-1", "1-2-3", "18446744073709551615", "0,,1", "-1"] { assert (try parse_magnet("$v2&so=$bad")).is_err() }
 }

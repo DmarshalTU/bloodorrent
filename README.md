@@ -14,12 +14,19 @@
 
 ## Features
 
-- **Several torrents at once** in a full-screen view that uses your terminal's own colours
-- **Magnet links and `.torrent` files**, with peers from HTTP and UDP trackers, the DHT and other peers
+- **Fast**: as much as a fast connection can take, and thousands of MiB/s on your own network
+- **Several torrents at once** in a full-screen view that uses your terminal's own colours, with speed graphs, peers, sources and files
+- **Runs in the background** if you like, and can be used from a browser or a phone
+- **Magnet links and `.torrent` files**, v1 and v2, with peers from trackers, the DHT, your local network and other peers, over TCP and uTP, IPv4 and IPv6, and with data from web servers too
+- **Encrypted connections**, and it asks your router to let others connect
 - **Picks up where it stopped**, including half-finished pieces
-- **Choose files**, limit speeds, or download in order to start watching early
+- **Choose files** and which come first, limit speeds, or download in order to start watching early
+- **Takes care of itself**: watches a folder for new torrents, moves what's complete, tells you or runs a command, and stops seeding when it's been enough
 - **Checks every piece**, and drops peers that send bad data
-- **One program**, with no daemon and no configuration file
+- **Makes torrents** from your own files
+- **One program** of a few megabytes that needs nothing else
+
+<img src="docs/browser.png" alt="The browser page with four torrents and the details of one" width="820">
 
 ## Install
 
@@ -56,35 +63,76 @@ mkdir -p ~/.local/bin && blood build -o ~/.local/bin/bloodorrent
 
 ```sh
 bloodorrent                                   # open the full-screen view
-bloodorrent -o ~/Downloads debian.torrent     # download one torrent
+bloodorrent -o ~/Downloads debian.torrent     # download one torrent, without the view
 bloodorrent -o ~/Downloads "magnet:?xt=..."   # quote magnet links
 ```
 
-In the view, paste a magnet link or the path of a `.torrent` file to add it. The list is kept between runs.
+In the view, paste a magnet link or the path of a `.torrent` file to add it, or drop the file on the terminal. The list is kept between runs. Press <kbd>?</kbd> for all keys; these are the ones to start with. The mouse works too.
 
 | Key | |
 |---|---|
-| <kbd>a</kbd> | Add a torrent |
-| <kbd>space</kbd> | Pause or continue |
-| <kbd>enter</kbd> | Choose files |
-| <kbd>o</kbd> | Download in order |
-| <kbd>s</kbd> | Keep seeding once it's complete |
+| <kbd>a</kbd> | Add a torrent, and choose where it goes |
+| <kbd>enter</kbd> | Details: speed, peers, sources and files |
+| <kbd>space</kbd> | Pause or go on |
+| <kbd>f</kbd> | Choose files, and which come first |
+| <kbd>s</kbd> | Keep uploading once it's complete |
+| <kbd>/</kbd> <kbd>v</kbd> <kbd>t</kbd> | Search, show one kind, sort |
+| <kbd>J</kbd> <kbd>K</kbd> | Change the order |
 | <kbd>l</kbd> | Limit speeds |
-| <kbd>d</kbd> | Remove from the list; the files stay |
+| <kbd>m</kbd> | Move the files to another folder |
+| <kbd>d</kbd> | Remove, with or without the files |
+| <kbd>b</kbd> | Keep running in the background |
 | <kbd>q</kbd> | Quit |
+
+### In the background, and in a browser
+
+```sh
+bloodorrent -b             # start in the background; more torrents can follow
+bloodorrent                # look at it in the terminal
+bloodorrent --link         # where a browser finds it
+bloodorrent --stop
+```
+
+The page only answers on your own computer. To use it from your phone, set `remote = "0.0.0.0:6880"` in the settings, and open the link with your computer's address in place of `localhost`. The part of the link after `#` is the key to it, so keep it to yourself. The connection isn't encrypted: only do this in a network you trust, and use a VPN or an SSH tunnel from elsewhere.
+
+### Settings
+
+`bloodorrent --settings` makes a settings file, if there's none, and says where it is. Every setting is in it with an explanation. Some examples:
+
+```toml
+dir = "~/Downloads"
+done_dir = "~/Films"         # move what's complete
+watch = "~/Torrents"         # add the .torrent files that appear here
+seed = true
+ratio = 2.0                  # stop uploading after twice the size
+on_done = "echo $TORRENT_NAME is in $TORRENT_DIR >> ~/done.txt"
+```
 
 <details>
 <summary><b>More for a single torrent</b></summary>
 
 ```sh
-bloodorrent -l file.torrent                   # list its files, with their numbers
-bloodorrent -f 1,3-5 file.torrent             # download only those files
+bloodorrent -l file.torrent                   # list its files
+bloodorrent -f 1,3-5 file.torrent             # download only these
 bloodorrent --down 2M --up 500K file.torrent  # limit speeds
 bloodorrent --in-order file.torrent           # from start to end
-bloodorrent -s file.torrent                   # keep seeding until Ctrl-C
+bloodorrent -s --ratio 2.0 file.torrent       # keep uploading until twice the size is sent
+bloodorrent --recheck file.torrent            # look for damage
 ```
 
 `bloodorrent --help` lists everything.
+
+</details>
+
+<details>
+<summary><b>Make a torrent</b></summary>
+
+```sh
+bloodorrent --create ~/my-film --tracker udp://tracker.example:1337/announce
+bloodorrent -s -o ~ my-film.torrent           # share it: -o is the folder that it's in
+```
+
+It also prints a magnet link. Without a tracker, others find you through the DHT. `--format hybrid` makes one for BitTorrent v1 and v2.
 
 </details>
 
@@ -94,8 +142,8 @@ Downloading 2 GiB on one machine, next to [libtorrent](https://libtorrent.org), 
 
 | Client | From a libtorrent seeder | From a bloodorrent seeder |
 |---|---|---|
-| **bloodorrent** | **1663 MiB/s** | **3501 MiB/s** |
-| libtorrent | 1107 MiB/s | 786 MiB/s |
+| **bloodorrent** | **1605 MiB/s** | **3484 MiB/s** |
+| libtorrent | 1074 MiB/s | 1263 MiB/s |
 
 Averages of 3 runs over TCP on a Ryzen 7 7800X3D, with libtorrent 2.1 mostly on its default settings. This compares the clients, not the internet: on real torrents, peers and your connection usually set the pace. To run it yourself with [uv](https://docs.astral.sh/uv/):
 
@@ -107,41 +155,51 @@ blood build -o bloodorrent && uv run bench/bench.py
 
 ```mermaid
 flowchart LR
-    T[Trackers] --> S
-    D[DHT] --> S
-    P[Peers] <--> S[Swarm<br>one thread]
-    S -- full pieces --> W[Workers<br>SHA-1, disk]
+    V[Terminal view] <--> E
+    B[Browser page] <--> E[Engine<br>the list]
+    E --> S
+    F[Trackers, DHT,<br>local network] --> S
+    P[Peers] <--> S[Swarm<br>one thread per torrent]
+    S -- full pieces --> W[Workers<br>hashes, disk]
     W -- verdicts --> S
-    S -- progress --> V[View]
+    H[Web servers] --> S
 ```
 
-Each torrent has one thread that owns all of its connections and state, so nothing in it needs a lock. Hashing and disk writes happen on other threads, so they never hold up the network.
+Each torrent has one thread that owns all of its connections and state, so nothing in it needs a lock. Hashing and disk writes happen on other threads, so they never hold up the network. The engine runs in the same program as the view, or on its own in the background; both views only send it commands and show what it says.
 
 | File in `src/` | |
 |---|---|
 | `swarm.blood` | The peer loop: connections, requests, uploads |
 | `pieces.blood` | Which piece to ask for next, and from whom |
-| `wire.blood`, `bencode.blood`, `metainfo.blood` | The protocol and file formats |
-| `tracker.blood`, `dht.blood` | Finding peers |
-| `storage.blood`, `saved.blood` | Files on disk, and what's kept between runs |
+| `utp.blood`, `mse.blood`, `web.blood` | uTP, encryption and web servers |
+| `wire.blood`, `bencode.blood`, `metainfo.blood`, `merkle.blood` | The protocol and file formats, v1 and v2 |
+| `tracker.blood`, `dht.blood`, `lan.blood` | Finding peers |
+| `node.blood`, `ports.blood` | Answering others in the DHT, and opening ports in the router |
+| `storage.blood`, `files.blood`, `saved.blood` | Files on disk, and what's kept between runs |
 | `session.blood` | One torrent from start to end |
+| `engine.blood`, `list.blood`, `api.blood` | All torrents, and what views can ask for |
 | `view.blood`, `screen.blood` | The full-screen view |
+| `background.blood`, `remote.blood`, `page.blood` | The engine in the background, and the browser page |
+| `create.blood` | Making torrents |
 
 ## Develop
 
 ```sh
 blood check   # types and ownership
 blood test    # includes whole downloads over real sockets
+
+# Every feature of a finished program against libtorrent, on Linux:
+blood build -o bloodorrent && uv run --with libtorrent true
+unshare -rmn uv run --offline bench/features.py bloodorrent
 ```
 
-## Not supported yet
+## Good to know
 
-- uTP, encrypted connections, and opening a port on the router (UPnP)
-- BitTorrent v2-only torrents
-- Answering other nodes' DHT queries
-- `https://` trackers that only offer TLS 1.2, such as Ubuntu's; the DHT finds peers for those torrents
-
-Blood is pre-alpha, and its TLS, which `https://` trackers use, hasn't been audited.
+- Blood is pre-alpha, its Windows support is experimental, and its TLS, which `https://` trackers and web servers use, hasn't been audited.
+- That TLS is version 1.3 only, so trackers and web servers that stop at 1.2, such as Ubuntu's tracker, don't work. The DHT finds peers for those torrents.
+- Encrypted connections hide what you do from simple filters. They don't hide it from someone who looks closely, and they don't hide your address: that takes a VPN.
+- Each running torrent takes a port of its own, from 6881 upwards.
+- A hybrid torrent runs as v1.
 
 ## License
 

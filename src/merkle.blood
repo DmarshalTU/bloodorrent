@@ -1,0 +1,315 @@
+/// The hash trees of BitTorrent v2 (BEP 52). Each file has one: its leaves are the SHA-256 of
+/// 16 KiB blocks, filled up with zeros to a power of two. The layer where a hash covers a whole
+/// piece comes with the torrent, and is checked against the file's root.
+namespace bloodorrent.merkle
+
+pub const HASH: u64 = 32
+/// The most hashes in one request, as BEP 52 advises.
+pub const MAX_ASK: u64 = 512
+/// Enough for the leaves of any file that fits in 64 bits.
+const MAX_LEVELS: u64 = 50
+const ZERO: [u8; 32] = [0; 32]
+
+/// How many levels a tree with `n` leaves has above them.
+pub fn levels(n: u64) -> u64 {
+    let up: u64 = 0
+    while (1u64 << up) < n { up += 1 }
+    up
+}
+
+/// Works out the root of a tree from the hashes of one level, handed over from left to right.
+/// Only the left halves still waiting for a right one are kept, so nothing is allocated.
+struct Sum { waiting: [u8; 1600], count: u64 }
+
+priv fn Sum.new() -> Sum { Sum { waiting: [0; 1600], count: 0 } }
+
+/// A pair's two hashes are put in `pair` and hashed from there.
+priv fn Sum.add(mut s: Sum, hash: [u8]) {
+    let pair: [u8; 64] = [0; 64]
+    put(mut pair, 32, hash)
+    let level: u64 = 0
+    while (s.count >> level) & 1 == 1 {
+        put(mut pair, 0, s.waiting[level * HASH..level * HASH + HASH])
+        let up = std.crypto.sha256(pair)
+        put(mut pair, 32, up)
+        level += 1
+    }
+    put(mut s.waiting, level * HASH, pair[32..64])
+    s.count += 1
+}
+
+/// The root `up` levels above the hashes, with `pad` standing for each that's missing on the right.
+priv fn Sum.root(s: Sum, up: u64, pad: [u8; 32]) -> [u8; 32] {
+    if s.count == 1u64 << up { return hash_in(s.waiting, up * HASH) }
+    let fill = pad
+    let right = pad
+    for level in 0..up {
+        // `right` is the unfinished node at this level, or all padding.
+        right = if (s.count >> level) & 1 == 1 { join(s.waiting[level * HASH..level * HASH + HASH], right) } else { join(right, fill) }
+        fill = join(fill, fill)
+    }
+    right
+}
+
+priv fn put(mut into: [u8], at: u64, hash: [u8]) {
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut into, at + i * 8, std.bytes.load_u64_le(hash, i * 8)) }
+}
+
+/// The 32 bytes at `at`.
+pub fn hash_in(d: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    put(mut out, 0, d[at..at + HASH])
+    out
+}
+
+priv fn join(left: [u8], right: [u8]) -> [u8; 32] {
+    let pair: [u8; 64] = [0; 64]
+    put(mut pair, 0, left)
+    put(mut pair, 32, right)
+    std.crypto.sha256(pair)
+}
+
+/// The hash of a piece, or of all of a file that fits in one. `up` is the height of its tree.
+pub fn piece_root(data: [u8], up: u64) -> [u8; 32] {
+    let s = Sum.new()
+    s.add_blocks(data)
+    s.root(up, ZERO)
+}
+
+priv fn Sum.add_blocks(mut s: Sum, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + bloodorrent.metainfo.BLOCK, data.len())
+        s.add(std.crypto.sha256(data[at..end]))
+        at = end
+    }
+}
+
+/// Hashes a piece that's read bit by bit. Each part but the last has to be whole blocks.
+pub struct Piece { sum: Sum }
+pub fn Piece.new() -> Piece { Piece { sum: Sum.new() } }
+pub fn Piece.add(mut p: Piece, data: [u8]) { p.sum.add_blocks(data) }
+pub fn Piece.root(p: Piece, up: u64) -> [u8; 32] { p.sum.root(up, ZERO) }
+
+/// The root of nothing but padding, `up` levels above the leaves.
+pub fn padding(up: u64) -> [u8; 32] {
+    let pad = ZERO
+    for _ in 0..up { pad = join(pad, pad) }
+    pad
+}
+
+/// The root of a file, from the hashes of its pieces, whose trees are `piece_up` high.
+pub fn layer_root(layer: [u8], piece_up: u64) -> [u8; 32] {
+    let s = Sum.new()
+    for i in 0..layer.len() / HASH { s.add(layer[i * HASH..i * HASH + HASH]) }
+    s.root(levels(s.count), padding(piece_up))
+}
+
+/// How many hashes from higher up have to come with `r` to prove it: those next to the way from
+/// the asked hashes to the root. The first levels follow from the hashes themselves.
+priv fn uncles(r: bloodorrent.wire.HashRange) -> u64 { (r.proofs + 1).saturating_sub(levels(r.len)) }
+
+/// Whether `r` asks for a sensible part of a layer with `up` levels above it.
+priv fn is_fine(r: bloodorrent.wire.HashRange, up: u64) -> bool {
+    r.len >= 2 && r.len <= MAX_ASK && r.len & (r.len - 1) == 0 && r.index % r.len == 0
+        && r.index + r.len <= 1u64 << up && r.proofs < up
+}
+
+/// Whether `hashes`, the answer to `r`, belongs to the file with root `r.root`, where the layer
+/// asked for is `up` levels below the root.
+pub fn proves(r: bloodorrent.wire.HashRange, up: u64, hashes: [u8]) -> bool {
+    if !is_fine(r, up) || levels(r.len) + uncles(r) != up || hashes.len() != (r.len + uncles(r)) * HASH { return false }
+    let s = Sum.new()
+    for i in 0..r.len { s.add(hashes[i * HASH..i * HASH + HASH]) }
+    let node = s.root(levels(r.len), ZERO)
+    let place = r.index / r.len
+    for i in r.len..r.len + uncles(r) {
+        let uncle = hashes[i * HASH..i * HASH + HASH]
+        node = if place & 1 == 1 { join(uncle, node) } else { join(node, uncle) }
+        place /= 2
+    }
+    bloodorrent.wire.same(node, r.root)
+}
+
+/// Answers other peers' requests for hashes of a v2 torrent. What's above a file's piece layer
+/// is worked out when it's first asked for and kept, so nobody can make us do it twice.
+pub struct Trees {
+    /// The files with a piece layer, sorted by root, and the levels above each one's layer, lowest first.
+    files: Vec<u64>
+    above: Vec<Vec<u8>>
+}
+
+pub fn Trees.new(info: bloodorrent.metainfo.Info) -> Trees {
+    let files: Vec<u64> = []
+    if info.v2 { for k in 0..info.files.len() { if info.files[k].len > info.piece_len { files.push(k) } } }
+    bloodorrent.metainfo.sort_by_root(mut files, info.files)
+    let above: Vec<Vec<u8>> = []
+    for _ in files { above.push([]) }
+    Trees { files, above }
+}
+
+/// Answers `r` with the hashes, or with a refusal if they can't be given. Those below the piece
+/// layer would take reading the file, and nobody needs them to download.
+pub fn Trees.reply(mut t: Trees, info: bloodorrent.metainfo.Info, r: bloodorrent.wire.HashRange, mut out: std.bytes.Bytes) {
+    let piece_up = levels(info.piece_len / bloodorrent.metainfo.BLOCK)
+    let k = bloodorrent.metainfo.first_with_root(t.files, info.files, r.root)
+    if k < t.files.len() && r.base >= piece_up && !info.missing.contains(t.files[k]) {
+        let f = info.files[t.files[k]]
+        if f.root is .Some(root) && bloodorrent.wire.same(root, r.root) {
+            let first = f.start / info.piece_len
+            let count = (f.len - 1) / info.piece_len + 1
+            let layer = info.hashes.view_of()[first * HASH..(first + count) * HASH]
+            let low = r.base - piece_up
+            let up = levels(count)
+            if low < up && is_fine(r, up - low) {
+                if t.above[k].is_empty() { t.above[k] = above(layer, piece_up) }
+                bloodorrent.wire.push_hashes_head(mut out, r, r.len + uncles(r))
+                for i in r.index..r.index + r.len { out.push_bytes(node_at(layer, t.above[k], piece_up, low, i)) }
+                let level = low + levels(r.len)
+                let place = r.index / r.len
+                for _ in 0..uncles(r) {
+                    out.push_bytes(node_at(layer, t.above[k], piece_up, level, place ^ 1))
+                    level += 1
+                    place /= 2
+                }
+                return
+            }
+        }
+    }
+    bloodorrent.wire.push_hash_reject(mut out, r)
+}
+
+/// Every level above `layer`, without the padding on the right.
+priv fn above(layer: [u8], piece_up: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(layer.len() + MAX_LEVELS * HASH)
+    let pad = padding(piece_up)
+    let below = layer.len() / HASH
+    for i in 0..(below + 1) / 2 { out.push_bytes(join(layer[i * 64..i * 64 + HASH], if i * 2 + 1 < below { hash_in(layer, i * 64 + HASH) } else { pad })) }
+    let from: u64 = 0
+    below = (below + 1) / 2
+    while below > 1 {
+        pad = join(pad, pad)
+        for i in 0..(below + 1) / 2 {
+            let left = from + i * 64
+            let node = join(out.view_range(left, left + HASH), if i * 2 + 1 < below { hash_in(out, left + HASH) } else { pad })
+            out.push_bytes(node)
+        }
+        from += below * HASH
+        below = (below + 1) / 2
+    }
+    out.into_vec()
+}
+
+/// Hash `i` of the level that's `level` above `layer`.
+priv fn node_at(layer: [u8], above: [u8], piece_up: u64, level: u64, i: u64) -> [u8; 32] {
+    let count = layer.len() / HASH
+    if level == 0 { return if i < count { hash_in(layer, i * HASH) } else { padding(piece_up) } }
+    let from: u64 = 0
+    for _ in 1..level {
+        count = (count + 1) / 2
+        from += count
+    }
+    if i < (count + 1) / 2 { hash_in(above, (from + i) * HASH) } else { padding(piece_up + level) }
+}
+
+test "file roots are right" {
+    // From libtorrent 2.1.3, for files that count from 0 to 250 again and again.
+    let known: Vec<(u64, str)> = [
+        (1, "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"),
+        (16384, "4348e3b98e8a327b34ced39c1da9e67cdb4cd5e48e4d7960607a3ae403d35f0c"),
+        (16385, "9d7887c65d577a0237fb3c0998b87b3a62762d03796889a2caea01db914ccbb8"),
+        (49153, "6b89f318fea750cf67e57b363445ebce1fef3958f2d8a82247d477ecb6890df4"),
+        (81920, "ecc31c9c67d9c7b8c7f2540df72208ac59a0dc2f7b2477b26638db313a245ca4"),
+        (262144, "936f20cb9f0648c16ce2556795f1cc50ad21a3e3ec53ed8a6e554a75f8a4357f"),
+        (262145, "d6f39dae7db99e68cc1fd1541d0b1d18494351053ab3ab19f7fcd0c442ed6b00"),
+        (1000000, "c6ba179eeb6d3fa33dd2f92a78d90d91d8230efcfb2c565375c85bf9e1e674cd"),
+    ]
+    for (len, root) in known {
+        let data: Vec<u8> = []
+        for i in 0..len { data.push((i % 251).to_u8()) }
+        let up = levels((len + bloodorrent.metainfo.BLOCK - 1) / bloodorrent.metainfo.BLOCK)
+        assert bloodorrent.metainfo.hex(piece_root(data, up)) == root
+        let bits = Piece.new()
+        let at: u64 = 0
+        while at < len {
+            let end = std.num.min(at + 2 * bloodorrent.metainfo.BLOCK, len)
+            bits.add(data.view_of()[at..end])
+            at = end
+        }
+        assert bloodorrent.metainfo.hex(bits.root(up)) == root
+        // The same root comes from the layer of 64 KiB pieces.
+        if len <= 65536 { continue }
+        let layer = std.bytes.Bytes.new()
+        for p in 0..(len + 65535) / 65536 { layer.push_bytes(piece_root(data.view_of()[p * 65536..std.num.min((p + 1) * 65536, len)], 2)) }
+        assert bloodorrent.metainfo.hex(layer_root(layer, 2)) == root
+    }
+}
+
+/// A v2 torrent of one file with `count` pieces of 32 KiB, and made-up hashes.
+priv fn made_up(count: u64) -> bloodorrent.metainfo.Info fails { bloodorrent.metainfo.Invalid } {
+    let layer = std.bytes.Bytes.new()
+    for i in 0..count { layer.push_bytes(std.crypto.sha256("$i")) }
+    let d = std.bytes.Bytes.new()
+    d.push_str("d9:file treed1:ad0:d6:lengthi${count * 32768}e11:pieces root32:")
+    let root = layer_root(layer, 1)
+    d.push_bytes(root)
+    d.push_str("eee12:meta versioni2e4:name1:a12:piece lengthi32768ee")
+    let layers = std.bytes.Bytes.new()
+    layers.push_str("d32:")
+    layers.push_bytes(root)
+    layers.push_str("${layer.len()}:")
+    layers.push_bytes(layer)
+    layers.push_byte('e')
+    bloodorrent.metainfo.parse_info(d, layers)?
+}
+
+test "one side's hashes convince the other" {
+    // Fewer than one request takes, exactly one, and many with a torn one at the end.
+    for count in [2u64, 3, 511, 512, 513, 3000] {
+        let has = made_up(count)?
+        let trees = Trees.new(has)
+        let wants = bloodorrent.metainfo.parse_info(has.raw, b"")?
+        let asks = wants.asks(100)
+        assert asks.len() == (count + MAX_ASK - 1) / MAX_ASK
+        let out = std.bytes.Bytes.new()
+        for r in asks {
+            out.clear()
+            trees.reply(has, r, mut out)
+            let .Some((.Hashes { from, to }, _)) = bloodorrent.wire.next(out, 0)? else { fail std.NotFound {} }
+            assert bloodorrent.wire.read_range(out, from) == r
+            let hashes = out.view_range(from + bloodorrent.wire.HASH_RANGE, to).to_vec()
+            // Any changed hash is noticed, also in the proof.
+            for spoiled in [0u64, hashes.len() / 2, hashes.len() - 1] {
+                let bad = hashes.clone()
+                bad[spoiled] = bad[spoiled] ^ 1
+                assert !wants.take_hashes(r, bad)
+            }
+            assert !wants.take_hashes(r, hashes.view_of()[..hashes.len() - HASH]) && wants.take_hashes(r, hashes)
+        }
+        assert wants.missing.is_empty() && wants.hashes == has.hashes
+    }
+}
+
+test "senseless requests for hashes are refused" {
+    let has = made_up(1000)?
+    let trees = Trees.new(has)
+    let good = bloodorrent.wire.HashRange { root: has.files[0].root ?? ZERO, base: 1, index: 512, len: 512, proofs: 9 }
+    let out = std.bytes.Bytes.new()
+    trees.reply(has, good, mut out)
+    trees.reply(has, bloodorrent.wire.HashRange { base: 3, index: 254, len: 2, proofs: 7, ..good }, mut out)
+    let .Some((.Hashes { .. }, at)) = bloodorrent.wire.next(out, 0)? else { fail std.NotFound {} }
+    let .Some((.Hashes { from, to }, _)) = bloodorrent.wire.next(out, at)? else { fail std.NotFound {} }
+    assert proves(bloodorrent.wire.read_range(out, from), 8, out.view_range(from + bloodorrent.wire.HASH_RANGE, to))
+    let huge: u64 = 0xffff_ffff
+    for r in [
+        bloodorrent.wire.HashRange { root: ZERO, ..good }, bloodorrent.wire.HashRange { base: 0, ..good }, bloodorrent.wire.HashRange { base: 11, ..good },
+        bloodorrent.wire.HashRange { base: huge, ..good }, bloodorrent.wire.HashRange { index: 1024, ..good }, bloodorrent.wire.HashRange { index: 1, ..good },
+        bloodorrent.wire.HashRange { index: huge, len: 1, ..good }, bloodorrent.wire.HashRange { len: 0, ..good }, bloodorrent.wire.HashRange { len: 3, index: 3, ..good },
+        bloodorrent.wire.HashRange { index: 0, len: 1024, ..good }, bloodorrent.wire.HashRange { proofs: 10, ..good }, bloodorrent.wire.HashRange { proofs: huge, ..good },
+    ] {
+        out.clear()
+        trees.reply(has, r, mut out)
+        let .Some((.HashReject { from }, _)) = bloodorrent.wire.next(out, 0)? else { fail std.NotFound {} }
+        assert bloodorrent.wire.read_range(out, from) == r && !proves(r, 10, b"")
+    }
+}

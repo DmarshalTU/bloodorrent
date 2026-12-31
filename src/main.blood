@@ -1,35 +1,69 @@
 /// A BitTorrent client for the terminal.
 namespace bloodorrent
 
-/// Download torrents
+/// Download torrents. Without one, or with several, this opens the full-screen view
 @derive(cli.Command)
 pub struct Args {
-    @cli.Command(positional: true, value_name: "TORRENT", help: ".torrent files or magnet links. Several, or none, open the full-screen view")
+    @cli.Command(positional: true, value_name: "TORRENT", help: ".torrent files or magnet links")
     sources: Vec<str>,
-    @cli.Command(short: "o", help: "Folder to download into", default: ".")
-    out: str,
-    @cli.Command(short: "f", help: "Only download these files, such as 1,3-5. -l shows their numbers", default: "")
-    files: str,
+    @cli.Command(short: "o", help: "Folder to download into [default: the current one]")
+    out: Option<str>,
+    @cli.Command(help: "Folder to move complete downloads to")
+    done_dir: Option<str>,
+    @cli.Command(short: "f", help: "Only download these files, such as 1,3-5. -l shows their numbers")
+    files: Option<str>,
+    @cli.Command(help: "Download these files first")
+    first: Option<str>,
     @cli.Command(short: "l", help: "List the files in the torrent, and stop")
     list: bool,
     @cli.Command(short: "s", help: "Keep uploading after the download, until it's stopped")
     seed: bool,
+    @cli.Command(help: "Keep uploading until this many times the size is sent, such as 2.0")
+    ratio: Option<str>,
+    @cli.Command(help: "Keep uploading for this long, such as 90m, 24h or 7d")
+    seed_time: Option<str>,
     @cli.Command(help: "Download from start to end, to watch or read it early")
     in_order: bool,
-    @cli.Command(help: "Most to download per second, such as 500K or 2M", default: "0")
-    down: str,
-    @cli.Command(help: "Most to upload per second", default: "0")
-    up: str,
+    @cli.Command(help: "Check all of the files again")
+    recheck: bool,
+    @cli.Command(help: "Most to download per second, such as 500K or 2M")
+    down: Option<str>,
+    @cli.Command(help: "Most to upload per second")
+    up: Option<str>,
     @cli.Command(short: "v", help: "Add the torrents to the full-screen view")
     view: bool,
-    @cli.Command(short: "p", help: "Port for incoming connections; the next ones are tried if it's taken", default: "6881")
-    port: u16,
-    @cli.Command(help: "Most peers to connect to, for each torrent", default: "200")
-    max_peers: u64,
-    @cli.Command(help: "Also connect to this peer, as IP:PORT (repeatable)")
+    @cli.Command(short: "b", help: "Keep the list running in the background, and add the torrents to it")
+    background: bool,
+    @cli.Command(help: "Show where a browser finds the engine in the background")
+    link: bool,
+    @cli.Command(help: "Stop the engine in the background")
+    stop: bool,
+    @cli.Command(short: "c", value_name: "PATH", help: "Make a .torrent file for a file or folder. -o names it")
+    create: Option<str>,
+    @cli.Command(value_name: "URL", help: "With --create: a tracker (repeatable)")
+    tracker: Vec<str>,
+    @cli.Command(value_name: "URL", help: "With --create: a web server that has the files (repeatable)")
+    web_seed: Vec<str>,
+    @cli.Command(help: "With --create: only find peers through the trackers")
+    private: bool,
+    @cli.Command(help: "With --create: a note for whoever downloads it")
+    comment: Option<str>,
+    @cli.Command(help: "With --create: v1, v2 or hybrid [default: v1]")
+    format: Option<str>,
+    @cli.Command(short: "p", help: "Port for incoming connections; the next ones are tried if it's taken [default: 6881]")
+    port: Option<u16>,
+    @cli.Command(help: "Most peers to connect to, for each torrent [default: 200]")
+    max_peers: Option<u64>,
+    @cli.Command(value_name: "IP:PORT", help: "Also connect to this peer (repeatable)")
     peer: Vec<str>,
+    @cli.Command(help: "Encrypted connections: allow, require or off [default: allow]")
+    encryption: Option<str>,
     @cli.Command(help: "Don't look for peers in the DHT")
     no_dht: bool,
+    @cli.Command(help: "Make a settings file if there's none, and show where it is")
+    settings: bool,
+    @cli.Command(help: "Be the engine in the background, for service managers. -b starts it for you")
+    engine: bool,
 }
 
 struct Failed { why: str }
@@ -37,74 +71,274 @@ struct Failed { why: str }
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, std.os.ExitCleanup, tls.Unaudited,
-        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, sys.DiskSys, sys.WinDiskSys, lan.Winsock,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {
         try {
-            let args = cli.parse_versioned<Args>("bloodorrent", "0.3.0", std.os.args())?
+            let args = cli.parse_versioned<Args>("bloodorrent", api.VERSION, std.os.args())?
             start(args)?
         } catch {
-            Failed { why } => { std.sys.Stdio.eprintln("bloodorrent: $why"); 1 }
-            metainfo.Invalid { why } => { std.sys.Stdio.eprintln("bloodorrent: $why"); 1 }
+            Failed { why } | background.Failed { why } | settings.Wrong { why } | metainfo.Invalid { why } | remote.Unreachable { why } => {
+                std.sys.Stdio.eprintln("bloodorrent: $why")
+                1
+            }
             std.sys.IoError { path, kind } => {
                 let place = if path.is_empty() { "" } else { "$path: " }
                 std.sys.Stdio.eprintln("bloodorrent: $place${kind.message()}")
                 1
             }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("bloodorrent: the system has no random numbers"); 1 }
             usage => cli.report(usage)
         }
     }
 }
 
-bundle Access = { session.Access, screen.Access, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Signals }
+bundle Access = { background.Access, screen.Access, terminal.TermWakeSys, std.sys.Env, std.sys.Stdio, std.sys.Tty }
 
-priv fn start(args: Args) -> u8 needs { Access } fails { std.sys.IoError, metainfo.Invalid, Failed } {
+priv fn start(args: Args) -> u8 needs { Access } fails { std.sys.IoError, metainfo.Invalid, Failed, background.Failed, settings.Wrong, remote.Unreachable, std.os.Errno } {
+    sys.allow_many_files()
     let folder = saved.folder()
-    if args.max_peers == 0 { fail Failed { why: "--max-peers has to be at least 1" } }
-    let down = limiter.parse(args.down) ?? fail Failed { why: "\"${args.down}\" isn't a speed such as 500K or 2M" }
-    let up = limiter.parse(args.up) ?? fail Failed { why: "\"${args.up}\" isn't a speed such as 500K or 2M" }
-    if !args.list && (args.view || args.sources.len() != 1) {
-        if !args.files.is_empty() || !args.peer.is_empty() { fail Failed { why: "--files and --peer are for a single torrent. In the full-screen view, press enter to choose files" } }
-        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail Failed { why: "the full-screen view needs a terminal. Name one torrent to run without it" } }
-        std.sys.Fs.make_dir_all(args.out)?
-        let config = screen.Config {
-            folder, dir: std.sys.Fs.resolve(args.out)?, port: args.port, max_peers: args.max_peers,
-            use_dht: !args.no_dht, seed: args.seed, in_order: args.in_order,
-        }
-        return screen.run(config, args.sources, down, up)?
+    let o = choose(args)?
+    if args.settings { return show_settings()? }
+    if args.create is .Some(path) { return make_torrent(args, path)? }
+    if args.stop || args.link { return ask_engine(folder, args.stop)? }
+    if args.list { return list_files(saved.load(folder, args.sources.get_cloned(0) ?? fail Failed { why: "name a .torrent file or a magnet link" })?)? }
+    let single = args.files is .Some(_) || args.first is .Some(_) || !args.peer.is_empty() || args.recheck || args.in_order
+    if !args.engine && !args.background && !args.view && args.sources.len() == 1 { return run_one(args, o, folder)? }
+    if single { fail Failed { why: "--files, --first, --peer, --in-order and --recheck are for a single torrent. The full-screen view has keys for these" } }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.make_dir_all(o.dir)?
+    o.dir = std.sys.Fs.resolve(o.dir)?
+    let c = engine.Config { folder: folder.clone(), settings: o, vars: sys.variables() }
+    if args.engine {
+        let lock = lock_list(folder)?
+        defer std.sys.Fs.close_quiet(move lock)
+        background.serve(c)?
+        return 0
     }
-    if args.sources.is_empty() { fail Failed { why: "name a .torrent file or a magnet link" } }
+    let sources: Vec<str> = []
+    for s in args.sources { sources.push(if s.starts_with("magnet:") { s.clone() } else { std.sys.Fs.resolve(s)? }) }
+    if args.background { return go_to_background(c, args, sources)? }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail Failed { why: "the full-screen view needs a terminal. Name one torrent to run without it, or use --background" } }
+    if background.find(folder) is .Some(place) { return visit(place, args, sources, c.settings)? }
+    let end = view_list(c, sources)?
+    if end == .Background { return go_to_background(c, args, [])? }
+    if end == .Quit { 0 } else { 1 }
+}
+
+/// The settings file, with what the command line says on top.
+priv fn choose(args: Args) -> settings.Settings needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, settings.Wrong, Failed } {
+    let o = settings.load(settings.path())?
+    if args.out is .Some(d) { if args.create is .None { o.dir = d.clone() } }
+    if o.dir.is_empty() { o.dir = "." }
+    if args.done_dir is .Some(d) { o.done_dir = std.path.join(std.sys.Fs.resolve(".")?, d) }
+    if args.down is .Some(t) { o.down = .Some(limiter.parse(t) ?? fail Failed { why: "\"$t\" isn't a speed such as 500K or 2M" }) }
+    if args.up is .Some(t) { o.up = .Some(limiter.parse(t) ?? fail Failed { why: "\"$t\" isn't a speed such as 500K or 2M" }) }
+    if args.ratio is .Some(t) { o.ratio = settings.ratio(t) ?? fail Failed { why: "\"$t\" isn't a ratio such as 2.0" } }
+    if args.seed_time is .Some(t) { o.seed_time = settings.duration(t) ?? fail Failed { why: "\"$t\" isn't a time such as 90m, 24h or 7d" } }
+    if args.seed || args.ratio is .Some(_) || args.seed_time is .Some(_) { o.seed = true }
+    if args.port is .Some(p) { o.port = p }
+    if args.max_peers is .Some(n) { o.max_peers = n }
+    if o.port == 0 { fail Failed { why: "--port has to be at least 1" } }
+    if o.max_peers == 0 { fail Failed { why: "--max-peers has to be at least 1" } }
+    if args.encryption is .Some(t) { o.encryption = settings.encryption(t) ?? fail Failed { why: "--encryption has to be allow, require or off" } }
+    if args.no_dht { o.dht = false }
+    o
+}
+
+/// The list belongs to one engine at a time.
+priv fn lock_list(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Failed } {
+    let lock = std.sys.Fs.open(std.path.join(folder, "list.lock"), .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => fail Failed { why: "the list is already open in another window" }
+        e => fail e
+    }
+    lock
+}
+
+priv fn show_settings() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = settings.path()
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, settings.EXAMPLE)?
+    }
+    std.sys.Stdio.write_out("$path\n")?
+    0
+}
+
+// The engine in the background
+
+priv fn ask_engine(folder: str, stop: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError, Failed, remote.Unreachable } {
+    let .Some(place) = background.find(folder) else { fail Failed { why: "nothing runs in the background" } }
+    if !stop { std.sys.Stdio.write_out("${place.link()}\n")?; return 0 }
+    remote.send(place.address, place.token, .Stop)?
+    // It says goodbye to trackers and saves everything first.
+    for _ in 0..200 {
+        if background.find(folder) is .None { std.sys.Stdio.write_out("stopped\n")?; return 0 }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail Failed { why: "it's still busy stopping" }
+}
+
+priv fn go_to_background(c: engine.Config, args: Args, sources: Vec<str>) -> u8 needs { Access } fails { std.sys.IoError, background.Failed, remote.Unreachable } {
+    let found = background.find(c.folder)
+    let place = if found is .Some(p) { p.clone() } else { background.start(c.folder, passed_on(args, c.settings))? }
+    if found is .Some(_) && passed_on(args, c.settings).len() > 2 { std.sys.Stdio.eprintln("it was already running, so it keeps its settings. --stop it first to change them") }
+    send_all(place, args, sources, c.settings)?
+    std.sys.Stdio.write_out("running in the background\nin the terminal: bloodorrent\nin a browser:    ${place.link()}\nto stop it:      bloodorrent --stop\n")?
+    0
+}
+
+priv fn send_all(place: background.Place, args: Args, sources: Vec<str>, o: settings.Settings) needs { http.Client } fails { remote.Unreachable } {
+    for s in sources { remote.send(place.address, place.token, .Add { source: s.clone(), dir: if args.out is .Some(_) { o.dir.clone() } else { "" } })? }
+}
+
+/// What was on the command line, for the engine that's started from here. The rest is in the settings file.
+priv fn passed_on(args: Args, o: settings.Settings) -> Vec<str> {
+    let out: Vec<str> = ["--out", o.dir.clone()]
+    for (name, value) in [("--down", args.down.clone()), ("--up", args.up.clone()), ("--ratio", args.ratio.clone()), ("--seed-time", args.seed_time.clone()), ("--encryption", args.encryption.clone())] {
+        if value is .Some(v) { out.push(name.clone()); out.push(v.clone()) }
+    }
+    if args.done_dir is .Some(_) { out.push("--done-dir"); out.push(o.done_dir.clone()) }
+    if args.port is .Some(p) { out.push("--port"); out.push("$p") }
+    if args.max_peers is .Some(n) { out.push("--max-peers"); out.push("$n") }
+    if args.seed { out.push("--seed") }
+    if args.no_dht { out.push("--no-dht") }
+    out
+}
+
+// The full-screen view
+
+priv fn view_settings(o: settings.Settings, in_background: bool) -> view.Settings needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    view.Settings { background: in_background, mouse: o.mouse, cwd: std.sys.Fs.resolve(".")?, home: std.sys.home_dir() ?? "" }
+}
+
+/// Shows the list, and runs it until the view is closed.
+priv fn view_list(c: engine.Config, sources: Vec<str>) -> view.End needs { Access } fails { std.sys.IoError, metainfo.Invalid, Failed } {
+    let lock = lock_list(c.folder)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let state = std.sync.Mutex.new(engine.open(c)?)
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let looks = view_settings(c.settings, false)?
+    // Before any other thread starts, as those would still be ended by the signals.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close() ?? ()
+    let commands: std.sync.Channel<api.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let outbox: std.sync.Channel<api.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move outbox)
+    let inbox: std.sync.Channel<screen.Msg> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move inbox)
+    let wanted: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    for s in sources { let _ = commands.try_send(.Add { source: s.clone(), dir: "" }) }
+    scope {
+        let work = fork { engine.serve(c, state, commands) }
+        let feeder = fork { engine.feed(state, commands, outbox, inbox, wanted, waker) }
+        let end = screen.run(looks, wake, inbox, outbox, wanted, signals)
+        outbox.close()
+        std.tasks.Task.join_ok(move feeder)
+        let _ = commands.try_send(.Stop)
+        std.tasks.Task.join_ok(move work)
+        end
+    }
+}
+
+/// Shows the list of the engine in the background.
+priv fn visit(place: background.Place, args: Args, sources: Vec<str>, o: settings.Settings) -> u8 needs { Access } fails { std.sys.IoError, remote.Unreachable } {
+    send_all(place, args, sources, o)?
+    let looks = view_settings(o, true)?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close() ?? ()
+    let outbox: std.sync.Channel<api.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move outbox)
+    let inbox: std.sync.Channel<screen.Msg> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move inbox)
+    let wanted: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let end = scope {
+        let feeder = fork { engine.feed_from(place.address, place.token, outbox, inbox, wanted, waker) }
+        let end = screen.run(looks, wake, inbox, outbox, wanted, signals)
+        outbox.close()
+        std.tasks.Task.join_ok(move feeder)
+        end
+    }
+    if end == .StopEngine { remote.send(place.address, place.token, .Stop)? }
+    if end == .TerminalLost { 1 } else { 0 }
+}
+
+// A single torrent
+
+priv fn run_one(args: Args, o: settings.Settings, folder: str) -> u8 needs { Access } fails { std.sys.IoError, metainfo.Invalid, Failed } {
     let t = saved.load(folder, args.sources[0])?
-    if args.list { list_files(t)?; return 0 }
     for text in args.peer {
         t.peers.push(std.sys.SocketAddr.parse(text) ?? fail Failed { why: "\"$text\" isn't an IP:PORT address" })
     }
-    let only: Vec<metainfo.Range> = if args.files.is_empty() { [] } else { metainfo.parse_ranges(args.files)? }
     let private = if t.info is .Some(i) { i.private } else { false }
     // A seeder can wait for others to connect.
-    if t.trackers.is_empty() && t.peers.is_empty() && (args.no_dht || private) && !args.seed {
-        fail Failed { why: "this torrent names no trackers or peers, and the DHT is off for it" }
+    if t.trackers.is_empty() && t.peers.is_empty() && t.web.is_empty() && ((!o.dht && !o.lan) || private) && !o.seed {
+        fail Failed { why: "this torrent names no trackers or peers, and may not look for them" }
     }
+    let only: Vec<metainfo.Range> = if args.files is .Some(text) { metainfo.parse_ranges(text)? } else { t.only.clone() }
+    let high: Vec<metainfo.Range> = if args.first is .Some(text) { metainfo.parse_ranges(text)? } else { [] }
+    std.sys.Fs.make_dir_all(o.dir)?
     let options = swarm.Options {
-        dir: args.out.clone(), saved: saved.prefix(folder, t.info_hash), seed: args.seed,
-        max_peers: args.max_peers, in_order: args.in_order, only,
+        dir: o.dir.clone(), saved: saved.prefix(folder, t.info_hash), seed: o.seed, max_peers: o.max_peers, in_order: args.in_order,
+        only, high, recheck: args.recheck, ratio: o.ratio, seed_time: o.seed_time, utp: o.utp, encryption: o.encryption,
     }
-    let task = session.Task { id: 0, run: 1, torrent: t, options, port: args.port, use_dht: !args.no_dht, dht_cache: std.path.join(folder, "dht") }
-    run_one(task, limiter.new(down), limiter.new(up))?
+    let task = session.Task { id: 0, run: 1, torrent: t, options, port: o.port, use_dht: o.dht, use_lan: o.lan, dht_cache: std.path.join(folder, "dht") }
+    // Before any other thread starts, as those would still be ended by the signals.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let vars = sys.variables()
+    defer signals.close() ?? ()
+    let down = limiter.new(o.down ?? 0)
+    let up = limiter.new(o.up ?? 0)
+    let opened = ports.new()
+    defer ports.release(move opened)
+    let board = node.Handle.new()
+    defer node.Handle.close(move board)
+    scope {
+        let router = fork { if o.open_ports { ports.serve(opened) } }
+        defer std.tasks.Task.join_ok(move router)
+        defer std.tasks.scope_token().cancel()
+        let end = show(task, signals, down, up, opened, board)?
+        if !end.complete { return end.code }
+        let done = sys.Finished { name: end.name.clone(), dir: std.sys.Fs.resolve(o.dir)?, hash: saved.hash_of(task.torrent), size: end.size }
+        if !o.done_dir.is_empty() {
+            std.sys.Fs.make_dir_all(o.done_dir)?
+            let to = std.sys.Fs.resolve(o.done_dir)?
+            if to != done.dir {
+                let moved = session.Task { id: 0, run: 1, torrent: saved.with_info(folder, task.torrent), options: task.options, port: o.port, use_dht: false, dht_cache: "", move_to: to.clone(), briefly: true }
+                if show(moved, signals, down, up, opened, board)?.code != 0 { return 1 }
+                done.dir = to
+            }
+        }
+        if !o.on_done.is_empty() { sys.run_command(o.on_done, done, vars) }
+        if o.notify { sys.notify(done, vars) }
+        end.code
+    }
 }
 
-/// Runs one torrent with a progress line. Returns the exit status.
-priv fn run_one(task: session.Task, down: limiter.Limiter, up: limiter.Limiter) -> u8 needs { Access } fails { std.sys.IoError } {
+/// How a run ended: the exit status, and whether it downloaded everything that was missing.
+struct Shown { code: u8, complete: bool, name: str, size: u64 }
+
+/// Runs one torrent with a progress line.
+priv fn show(task: session.Task, signals: std.sys.SignalWatcher, down: limiter.Limiter, up: limiter.Limiter, opened: std.sync.Mutex<ports.Board>, board: node.Handle) -> Shown needs { Access } fails { std.sys.IoError } {
+    let end = Shown { code: 0, complete: false, name: task.torrent.name.clone(), size: 0 }
+    let left: u64 = 1
     let tty = std.sys.Stdio.is_tty(1)
     let clear = if tty { "\r\x1b[K" } else { "" }
     if task.torrent.info is .None { std.sys.Stdio.write_out("${task.torrent.name}\n")? }
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
     let reports: std.sync.Channel<swarm.Report> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move reports)
     let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     scope {
-        let job = fork { session.run(task, reports, stop, down, up) }
+        let job = fork { session.run(task, reports, stop, down, up, opened, board) }
         defer std.tasks.Task.join_ok(move job)
         defer stop.store(task.run, .Relaxed)
         let lines: u64 = 0
@@ -112,10 +346,23 @@ priv fn run_one(task: session.Task, down: limiter.Limiter, up: limiter.Limiter) 
             if std.sys.Signals.try_recv(signals)? is .Some(_) { stop.store(task.run, .Relaxed) }
             let .Ok(r) = reports.recv_timeout(100_000_000) else { continue }
             match r.event {
-                .Contents(info) => std.sys.Stdio.write_out("$clear${info.name}  ${status.bytes(info.total)}\n")?
+                .Contents(info) => {
+                    end.name = info.name.clone()
+                    std.sys.Stdio.write_out("$clear${info.name}  ${status.bytes(info.total)}\n")?
+                }
                 .Checking(percent) => if tty { std.sys.Stdio.write_out("${clear}checking what's already here  $percent%")? }
-                .Progress { status: st, note } => {
-                    let line = if note.is_empty() { status.line(st) } else { "waiting for peers  $note" }
+                .Moving(percent) => if tty { std.sys.Stdio.write_out("${clear}moving  $percent%")? }
+                .Moved(dir) => std.sys.Stdio.write_out("${clear}moved to $dir\n")?
+                .Stuck(why) => {
+                    std.sys.Stdio.write_out(clear)?
+                    std.sys.Stdio.eprintln("bloodorrent: can't move the files: $why")
+                    end.code = 1
+                    return end
+                }
+                .Progress { status: st, note, .. } => {
+                    end.size = st.total
+                    if st.total > 0 { left = st.left }
+                    let line = if note.is_empty() || st.down_rate > 0 { status.line(st) } else { "waiting for peers  $note" }
                     if tty {
                         std.sys.Stdio.write_out("\r${status.fit(line, width())}\x1b[K")?
                     } else if lines % 10 == 9 {
@@ -123,18 +370,22 @@ priv fn run_one(task: session.Task, down: limiter.Limiter, up: limiter.Limiter) 
                     }
                     lines += 1
                 }
-                .Ended { finished, trouble, downloaded, uploaded } => {
+                .Ended { finished, trouble, downloaded, uploaded, .. } => {
                     if !trouble.is_empty() {
                         std.sys.Stdio.write_out(clear)?
                         std.sys.Stdio.eprintln("bloodorrent: $trouble")
-                        return 1
+                        end.code = 1
+                        return end
                     }
-                    if finished && downloaded == 0 {
+                    if task.briefly { return end }
+                    end.complete = left == 0 && downloaded > 0
+                    if finished && downloaded == 0 && uploaded == 0 {
                         std.sys.Stdio.write_out("${clear}already complete in ${task.options.dir}\n")?
-                        return 0
+                        return end
                     }
                     std.sys.Stdio.write_out("$clear${if finished { "done" } else { "stopped" }}  downloaded ${status.bytes(downloaded)}, uploaded ${status.bytes(uploaded)}\n")?
-                    return if finished { 0 } else { 130 }
+                    end.code = if finished { 0 } else { 130 }
+                    return end
                 }
             }
         }
@@ -149,7 +400,7 @@ priv fn width() -> u64 needs { std.sys.Tty } {
     if cols == 0 { 80 } else { cols }
 }
 
-priv fn list_files(t: metainfo.Torrent) needs { std.sys.Stdio } fails { std.sys.IoError, Failed } {
+priv fn list_files(t: metainfo.Torrent) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let .Some(info) = t.info else { fail Failed { why: "a magnet link doesn't say which files it has" } }
     let out = "${info.name}  ${status.bytes(info.total)}  ${metainfo.hex(t.info_hash)}\n"
     for i in 0..info.files.len() {
@@ -157,4 +408,44 @@ priv fn list_files(t: metainfo.Torrent) needs { std.sys.Stdio } fails { std.sys.
         out.push("  ${info.files[i].path}  ${status.bytes(info.files[i].len)}\n")
     }
     std.sys.Stdio.write_out(out)?
+    0
+}
+
+// Making torrents
+
+/// Makes a `.torrent` file for a file or folder, and shows its magnet link.
+priv fn make_torrent(args: Args, path: str) -> u8 needs { create.Access, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, metainfo.Invalid, Failed } {
+    let options = create.Options {
+        format: match args.format ?? "v1" { "v1" => .V1, "v2" => .V2, "hybrid" => .Hybrid, other => fail Failed { why: "\"$other\" isn't v1, v2 or hybrid" } }
+        trackers: [], web: args.web_seed.clone(), private: args.private, comment: if args.comment is .Some(c) { c.clone() } else { "" },
+    }
+    for url in args.tracker {
+        if !tracker.is_supported(url) { fail Failed { why: "\"$url\" isn't a tracker address: it has to start with udp://, http:// or https://" } }
+        options.trackers.push([url.clone()])
+    }
+    if args.private && args.tracker.is_empty() { fail Failed { why: "a private torrent needs a --tracker, as nothing else may find peers for it" } }
+    let whole = std.sys.Fs.resolve(path)?
+    let plan = create.plan(whole, options)?
+    let file = args.out ?? "${std.path.file_name(whole) ?? "shared"}.torrent"
+    if std.sys.Fs.exists(file)? { fail Failed { why: "$file already exists" } }
+    let hashed: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let made = scope {
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let line = fork { show_hashing(hashed, plan.size, done) }
+        defer std.tasks.Task.join_ok(move line)
+        defer done.store(true, .Relaxed)
+        create.build(plan, options, hashed)?
+    }
+    std.sys.Fs.write_atomic(file, made)?
+    std.sys.Stdio.write_out("$file  ${status.bytes(plan.size)}\n${metainfo.magnet(metainfo.parse(made)?)}\n")?
+    0
+}
+
+priv fn show_hashing(hashed: std.sync.Atomic<u64>, total: u64, done: std.sync.Atomic<bool>) needs { std.sys.Stdio, std.sys.Clock } {
+    if !std.sys.Stdio.is_tty(1) { return }
+    while !done.load(.Relaxed) {
+        std.sys.Clock.sleep(std.time.millis(100))
+        let _ = try std.sys.Stdio.write_out("\r\x1b[K${status.percent(hashed.load(.Relaxed), std.num.max(total, 1))}")
+    }
+    let _ = try std.sys.Stdio.write_out("\r\x1b[K")
 }

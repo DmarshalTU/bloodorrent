@@ -86,13 +86,17 @@ priv fn announce_http(url: str, a: Announce, timeout_ms: u64) -> Reply needs { h
     }
 }
 
-priv fn http_trouble(kind: http.RequestError) -> str {
+/// Troubles that won't go away.
+pub const NO_HOST: str = "can't find the host"
+pub const NO_TLS: str = "no secure connection"
+
+pub fn http_trouble(kind: http.RequestError) -> str {
     match kind {
         .Timeout { .. } => "no answer"
-        .Dns { .. } => "can't find the host"
+        .Dns { .. } => NO_HOST
         .Connect { .. } => "can't connect"
         .InvalidUrl { .. } => "bad address"
-        .Tls { .. } => "no secure connection"
+        .Tls { .. } => NO_TLS
         _ => "the request failed"
     }
 }

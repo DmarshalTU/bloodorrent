@@ -1,0 +1,1163 @@
+/// A full node of the BitTorrent DHT: it answers the questions of others (BEP 5), over IPv4 and
+/// IPv6 (BEP 32), which is what keeps the DHT going and lets others find our torrents. One runs
+/// per process. `dht.blood` has the searches, which work without it.
+///
+/// `Node` holds all state and never touches sockets or clocks: packets and the time go in, and
+/// what has to be sent ends up in `out`. `serve` connects it to the network.
+namespace bloodorrent.node
+
+/// What the node shares with the rest of the program. Whoever runs torrents adds them here, so
+/// that others who ask the node for peers learn about us.
+pub struct Handle {
+    /// The UDP port others can ask us on, or 0 while the node isn't running.
+    port: std.sync.Atomic<u64>
+    /// How many nodes we know that answer.
+    nodes: std.sync.Atomic<u64>
+    /// How many queries of others were answered.
+    answered: std.sync.Atomic<u64>
+    priv ours: std.sync.Mutex<Vec<Ours>>
+}
+
+/// A torrent of ours, and the TCP port where we take connections for it.
+@derive(Copy)
+struct Ours { hash: [u8; 20], port: u16 }
+
+pub fn Handle.new() -> Handle {
+    let none: Vec<Ours> = []
+    Handle { port: std.sync.Atomic.new(0), nodes: std.sync.Atomic.new(0), answered: std.sync.Atomic.new(0), ours: std.sync.Mutex.new(move none) }
+}
+
+/// Tells those who ask for the torrent that we have it. Adding it again changes the port.
+pub fn Handle.add(h: Handle, info_hash: [u8; 20], port: u16) {
+    h.ours.with { mut list =>
+        list.retain { o => !bloodorrent.wire.same(o.hash, info_hash) }
+        list.push(Ours { hash: info_hash, port })
+    }
+}
+
+pub fn Handle.remove(h: Handle, info_hash: [u8; 20]) {
+    h.ours.with { mut list => list.retain { o => !bloodorrent.wire.same(o.hash, info_hash) } }
+}
+
+pub fn Handle.close(move h: Handle) {
+    let Handle { ours, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move ours)
+}
+
+/// Our port for a torrent, or 0 if it isn't ours.
+priv fn Handle.port_for(h: Handle, info_hash: [u8]) -> u16 {
+    h.ours.with { mut list =>
+        let port: u16 = 0
+        for o in list { if bloodorrent.wire.same(o.hash, info_hash) { port = o.port } }
+        port
+    }
+}
+
+const SECOND: u64 = 1_000_000_000
+const MINUTE: u64 = 60 * SECOND
+
+/// Nodes in a bucket, and in an answer.
+const BUCKET: u64 = 8
+const MAX_BUCKETS: u64 = 160
+/// A node that was quiet for this long is asked whether it's still there.
+const QUIET: u64 = 15 * MINUTE
+const ASK_AGAIN: u64 = 30 * SECOND
+/// A node is forgotten after this many questions in a row without an answer.
+const MAX_FAILURES: u64 = 3
+const ANSWER_TIMEOUT: u64 = 4 * SECOND
+/// Most questions of one family waiting for an answer.
+const MAX_ASKED: u64 = 128
+/// Quiet nodes asked at a time.
+const CHECKS: u64 = 16
+/// Nodes looked at in one answer. More than a few would let one packet make us send many.
+const MAX_TOLD: u64 = 16
+
+const TOKEN_LIFE: u64 = 5 * MINUTE
+const PEER_LIFE: u64 = 30 * MINUTE
+const MAX_TORRENTS: u64 = 2_000
+const MAX_PEERS: u64 = 200
+/// Peers of a torrent at one address: people share addresses, but not by the hundred.
+const MAX_PER_ADDRESS: u64 = 4
+
+/// The largest answer. It has to fit an IPv6 packet, which can be as small as 1280 bytes.
+const MAX_ANSWER: u64 = 1_200
+/// The longest name of a query we repeat in our answer. Most use 2 or 4 bytes.
+const MAX_NAME: u64 = 32
+
+/// Queries answered for one address: this many at once, then 5 a second.
+const SOURCE_BURST: u64 = 30
+const SOURCE_EVERY: u64 = SECOND / 5
+const SOURCES: u64 = 1_024
+/// Bytes of answers a second for everyone together, and at once after a quiet time.
+const ANSWER_RATE: u64 = 65_536
+const ANSWER_BURST: u64 = 262_144
+/// Packets read before looking up from the socket.
+const BATCH: u64 = 64
+
+/// Reports about our own address that count, and how many have to agree.
+const MAX_VOTES: u64 = 15
+const MIN_VOTES: u64 = 5
+
+const TICK: u64 = 30 * SECOND
+const TICK_BUSY: u64 = SECOND
+const PORTS_TO_TRY: u64 = 50
+const SAVE_FIRST: u64 = 2 * MINUTE
+const SAVE_EVERY: u64 = 30 * MINUTE
+const LOOK_UP_FIRST: u64 = 15 * SECOND
+const LOOK_UP_MOST: u64 = 10 * MINUTE
+
+/// A node that has answered us.
+@derive(Copy)
+struct Entry {
+    who: bloodorrent.dht.Contact
+    /// When we last heard from it.
+    seen: u64
+    asked: u64
+    /// Questions in a row that it didn't answer.
+    failures: u64
+}
+
+/// The nodes we know. Bucket `i` has those whose ids share exactly the first `i` bits with ours,
+/// and the last one all that share more; it's split when it's full. So we know the more of a
+/// region the closer it is to us.
+struct Table { us: [u8; 20], buckets: Vec<Vec<Entry>> }
+
+/// A question we're waiting for the answer to.
+@derive(Copy)
+struct Asked {
+    addr: std.sys.SocketAddr
+    number: u16
+    at: u64
+    /// A well-known node. They're busy enough, so they're kept out of the table.
+    entrance: bool
+}
+
+@derive(Copy)
+struct Peer { addr: std.sys.SocketAddr, at: u64 }
+struct Torrent { hash: [u8; 20], peers: Vec<Peer> }
+
+/// The address that `from` sees us at. Ports don't count, so they're 0.
+@derive(Copy)
+struct Vote { from: std.sys.SocketAddr, seen: std.sys.SocketAddr }
+
+/// All that belongs to one address family.
+struct Side {
+    /// Whether nodes of this family can be reached, as far as we know.
+    on: bool
+    table: Table
+    asked: Vec<Asked>
+    /// Marks of addresses that were asked lately, so that those that never answer aren't asked
+    /// each time someone mentions them.
+    tried: Vec<u64>
+    votes: Vec<Vote>
+    /// Our address as others see it.
+    outside: Option<std.sys.SocketAddr>
+    torrents: Vec<Torrent>
+}
+
+/// How many more queries an address may ask.
+@derive(Copy)
+struct Source { mark: u64, left: u64, at: u64 }
+
+struct Packet { to: std.sys.SocketAddr, data: std.bytes.Bytes }
+
+struct Node {
+    secret: Vec<u8>
+    salt: u64
+    rng: std.rand.Rng
+    /// See `bloodorrent.dht.family`.
+    sides: [Side; 2]
+    /// Nodes from the last run that haven't been asked yet.
+    starters: Vec<bloodorrent.dht.Contact>
+    sources: Vec<Source>
+    /// Bytes that may still be sent as answers, as of `filled`.
+    budget: u64
+    filled: u64
+    out: Vec<Packet>
+    next_tick: u64
+    /// When to search for our own neighbours again.
+    next_search: u64
+}
+
+pub bundle Access = { bloodorrent.dht.Access, std.sys.Random, std.tasks.Tasks }
+
+/// Answers others until the scope is cancelled, on UDP `port` or the next free one; `h.port`
+/// says which. What it learned is kept in `folder` for the next run.
+pub fn serve(port: u16, folder: str, h: Handle) needs { Access } {
+    let .Some((v4, v6, chosen)) = open_sockets(port) else { return }
+    defer bloodorrent.dht.close_socket(v4)
+    defer bloodorrent.dht.close_socket(v6)
+    let .Ok(random) = try std.sys.Random.bytes(48) else { return }
+    let n = new_node(random)
+    let path = std.path.join(folder, "dht-node")
+    if (try std.sys.Fs.read(path)).ok() is .Some(d) { restore(mut n, d) }
+    if n.starters.len() < BUCKET {
+        if (try std.sys.Fs.read(std.path.join(folder, "dht"))).ok() is .Some(d) { n.starters.append_move(bloodorrent.dht.read_cache(d)) }
+    }
+    h.port.store(chosen.to_u64(), .Relaxed)
+    // The network failing us isn't worth stopping the program for.
+    let _ = try run(mut n, h, v4, v6, path)
+    save(n, path)
+    h.port.store(0, .Relaxed)
+    h.nodes.store(0, .Relaxed)
+}
+
+/// Sockets for IPv4 and IPv6 on the same port, `port` or one of the next. The second is -1
+/// without IPv6.
+priv fn open_sockets(port: u16) -> Option<(i32, i32, u16)> needs { std.sys.Net } {
+    for i in 0..PORTS_TO_TRY {
+        let p = port.to_u64() + i
+        if p == 0 || p > 65535 { continue }
+        let v4 = (try bloodorrent.dht.open_socket(p.to_u16(), false)).ok() ?? -1
+        if v4 < 0 { continue }
+        let taken = false
+        let v6 = try { bloodorrent.dht.open_socket(p.to_u16(), true)? } catch {
+            std.sys.IoError { kind, .. } => { taken = kind == .Other { code: std.os.EADDRINUSE }; -1 }
+        }
+        if !taken { return .Some((v4, v6, p.to_u16())) }
+        bloodorrent.dht.close_socket(v4)
+    }
+    .None
+}
+
+priv fn run(mut n: Node, h: Handle, v4: i32, v6: i32, path: str) needs { Access } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register(mut poll, v4, std.sys.Token { raw: bloodorrent.dht.V4 }, .of(.Readable))?
+    if v6 >= 0 { std.sys.Poll.register(mut poll, v6, std.sys.Token { raw: bloodorrent.dht.V6 }, .of(.Readable))? }
+    let fds: [i32; 2] = [v4, v6]
+    let ready: Vec<std.sys.PollEvent> = []
+    let packet = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let next_save = start + SAVE_FIRST
+    let look_up_pause = LOOK_UP_FIRST
+    // Nodes from the last run are tried first.
+    let next_look_up = if n.starters.len() < BUCKET { start } else { start + LOOK_UP_FIRST }
+    loop {
+        if is_cancelled() { return }
+        let now = std.sys.Clock.now()
+        // The network can change while we run.
+        if now >= n.next_search || now >= next_look_up { n.sides[bloodorrent.dht.V6].on = v6 >= 0 && bloodorrent.dht.has_v6() }
+        if n.sides[bloodorrent.dht.V4].table.len() >= BUCKET {
+            look_up_pause = LOOK_UP_FIRST
+            next_look_up = now + LOOK_UP_FIRST
+        } else if now >= next_look_up {
+            enter(mut n, now)
+            // Without a network this fails each time, so it's tried less and less often.
+            next_look_up = now + look_up_pause
+            look_up_pause = std.num.min(look_up_pause * 2, LOOK_UP_MOST)
+        }
+        if now >= n.next_tick {
+            n.tick(now)
+            h.nodes.store(n.sides[bloodorrent.dht.V4].table.len() + n.sides[bloodorrent.dht.V6].table.len(), .Relaxed)
+        }
+        flush(mut n, fds)
+        if now >= next_save {
+            save(n, path)
+            next_save = now + SAVE_EVERY
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(n.next_tick.saturating_sub(std.sys.Clock.now())))?
+        let flooded = false
+        for e in ready {
+            let fd = fds[e.token.raw]
+            let count: u64 = 0
+            while count < BATCH && bloodorrent.dht.receive(fd, mut packet) is .Some(from) {
+                count += 1
+                // Anyone can send us anything; what makes no sense is dropped.
+                if (try n.receive(h, from, packet, std.sys.Clock.now())) is .Ok(true) { let _ = h.answered.fetch_add(1, .Relaxed) }
+                flush(mut n, fds)
+            }
+            if count == BATCH { flooded = true }
+        }
+        // Meanwhile the system drops what doesn't fit its buffer, which costs us nothing.
+        if flooded { let _ = try std.tasks.sleep(std.time.millis(10)) }
+    }
+}
+
+priv fn is_cancelled() -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.seconds(0))?; false } catch { std.tasks.Cancelled {} => true }
+}
+
+/// Asks the well-known nodes for our neighbours.
+priv fn enter(mut n: Node, now: u64) needs { std.sys.Dns, std.tasks.Tasks } {
+    for place in bloodorrent.dht.ENTRANCES {
+        if is_cancelled() { return }
+        for addr in bloodorrent.dht.look_up(place) {
+            let f = bloodorrent.dht.family(addr)
+            if n.sides[f].on { n.ask(addr, n.sides[f].table.us, now, true) }
+        }
+    }
+}
+
+priv fn flush(mut n: Node, fds: [i32]) needs { std.sys.Net } {
+    // A packet that can't be sent is like one that got lost.
+    for p in n.out { let _ = bloodorrent.dht.send(fds[bloodorrent.dht.family(p.to)], p.to, p.data) }
+    n.out.clear()
+}
+
+/// Writes our ids and the nodes we know, in the form of a cache file with two more entries.
+priv fn save(n: Node, path: str) needs { std.sys.Fs } {
+    let lists = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    for f in 0..2 {
+        for c in n.sides[f].table.closest(n.sides[f].table.us, bloodorrent.dht.MAX_SAVED) { bloodorrent.dht.push_contact(mut lists[f], c.id, c.addr) }
+    }
+    // Offline, what the last run knew is worth more.
+    if lists[0].is_empty() && lists[1].is_empty() { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d2:id20:")
+    out.push_bytes(n.sides[bloodorrent.dht.V4].table.us)
+    out.push_str("3:id620:")
+    out.push_bytes(n.sides[bloodorrent.dht.V6].table.us)
+    bloodorrent.dht.push_nodes(mut out, lists[0], lists[1])
+    out.push_str("e")
+    let _ = try std.sys.Fs.write_atomic(path, out)
+}
+
+priv fn restore(mut n: Node, d: [u8]) {
+    let keys: [Vec<u8>; 2] = [b"id".to_vec(), b"id6".to_vec()]
+    for f in 0..2 {
+        if (try hash_in(d, 0, keys[f])) is .Ok(id) { n.sides[f].table = new_table(id) }
+    }
+    n.starters = bloodorrent.dht.read_cache(d)
+}
+
+priv fn new_node(random: [u8]) -> Node {
+    let r = std.bytes.Reader.new(random)
+    let salt = r.u64_be() ?? 0
+    let rng = std.rand.seeded(r.u64_be() ?? 0)
+    let v4 = new_side(random_id(mut rng), true)
+    let v6 = new_side(random_id(mut rng), false)
+    Node {
+        secret: random[16..].to_vec(), salt, rng, sides: [v4, v6], starters: [],
+        sources: Vec.filled(SOURCES, Source { mark: 0, left: 0, at: 0 }),
+        budget: ANSWER_BURST, filled: 0, out: [], next_tick: 0, next_search: 0,
+    }
+}
+
+priv fn new_side(us: [u8; 20], on: bool) -> Side {
+    Side { on, table: new_table(us), asked: [], tried: Vec.filled(SOURCES, 0), votes: [], outside: .None, torrents: [] }
+}
+
+priv fn random_id(mut rng: std.rand.Rng) -> [u8; 20] {
+    let id: [u8; 20] = [0; 20]
+    for i in 0..20 { id[i] = (rng.next() >> 56).to_u8() }
+    id
+}
+
+priv fn new_table(us: [u8; 20]) -> Table { Table { us, buckets: [[]] } }
+
+/// How many bits `a` and `b` have in common before the first that differs.
+priv fn common_bits(a: [u8], b: [u8]) -> u64 {
+    for i in 0..20 {
+        let d = a[i] ^ b[i]
+        if d == 0 { continue }
+        let bits = i * 8
+        while d & 0x80 == 0 {
+            d = d << 1
+            bits += 1
+        }
+        return bits
+    }
+    160
+}
+
+priv fn Table.bucket_of(t: Table, id: [u8]) -> u64 { std.num.min(common_bits(t.us, id), t.buckets.len() - 1) }
+
+priv fn Table.len(t: Table) -> u64 {
+    let n: u64 = 0
+    for b in t.buckets { n += b.len() }
+    n
+}
+
+/// Whether there may be room for a node with this id.
+priv fn Table.wants(t: Table, id: [u8]) -> bool {
+    let i = t.bucket_of(id)
+    if bloodorrent.wire.same(t.us, id) || t.buckets[i].any({ e => bloodorrent.wire.same(e.who.id, id) }) { return false }
+    i + 1 == t.buckets.len() || t.buckets[i].len() < BUCKET || t.buckets[i].any { e => e.failures > 0 }
+}
+
+/// Takes in a node that just answered.
+priv fn Table.add(mut t: Table, who: bloodorrent.dht.Contact, now: u64) {
+    if bloodorrent.wire.same(t.us, who.id) { return }
+    for b in mut t.buckets {
+        for e in mut b {
+            if e.who.addr == who.addr && bloodorrent.wire.same(e.who.id, who.id) {
+                e.seen = now
+                e.failures = 0
+                return
+            }
+        }
+        // It changed its id, as after a restart.
+        b.retain { e => e.who.addr != who.addr }
+    }
+    // One machine posing as many nodes could take over the table.
+    if is_public(who.addr) {
+        for b in t.buckets { if (b.any({ e => e.who.addr.ip() == who.addr.ip() })) { return } }
+    }
+    t.place(Entry { who, seen: now, asked: 0, failures: 0 })
+}
+
+/// Puts a node in its bucket if there's room, or in place of one that stopped answering.
+priv fn Table.place(mut t: Table, new: Entry) {
+    loop {
+        let i = t.bucket_of(new.who.id)
+        // Its id has another address. That one stays while it answers, or anyone could take its place.
+        if t.buckets[i].find_index({ e => bloodorrent.wire.same(e.who.id, new.who.id) }) is .Some(k) {
+            if t.buckets[i][k].failures > 0 { t.buckets[i][k] = new }
+            return
+        }
+        if t.buckets[i].len() < BUCKET {
+            t.buckets[i].push(new)
+            return
+        }
+        if t.buckets[i].find_index({ e => e.failures > 0 }) is .Some(k) {
+            t.buckets[i][k] = new
+            return
+        }
+        if i + 1 < t.buckets.len() || t.buckets.len() == MAX_BUCKETS { return }
+        let full = std.mem.take(mut t.buckets[i])
+        t.buckets.push([])
+        for e in full { t.buckets[t.bucket_of(e.who.id)].push(e) }
+    }
+}
+
+/// Notes that the node at `addr` didn't answer.
+priv fn Table.fail_at(mut t: Table, addr: std.sys.SocketAddr) {
+    for b in mut t.buckets {
+        for e in mut b { if e.who.addr == addr { e.failures += 1 } }
+        b.retain { e => e.failures < MAX_FAILURES }
+    }
+}
+
+/// Up to `most` nodes that answer, closest to `target` first.
+priv fn Table.closest(t: Table, target: [u8; 20], most: u64) -> Vec<bloodorrent.dht.Contact> {
+    let best: Vec<bloodorrent.dht.Contact> = []
+    for b in t.buckets {
+        for e in b {
+            if e.failures == 0 { best.insert_top_k(e.who, most, { a, b => bloodorrent.dht.closer(a.id, b.id, target) }) }
+        }
+    }
+    best
+}
+
+/// A random id that belongs in bucket `i`.
+priv fn Table.id_in(t: Table, i: u64, mut rng: std.rand.Rng) -> [u8; 20] {
+    let id = random_id(mut rng)
+    for bit in 0..i { set_bit(mut id, bit, bit_at(t.us, bit)) }
+    if i + 1 < t.buckets.len() { set_bit(mut id, i, !bit_at(t.us, i)) }
+    id
+}
+
+/// The bit's place in its byte: the first is the highest.
+priv fn mask_of(bit: u64) -> u8 { 0x80u8 >> (bit % 8).to_u8() }
+
+priv fn bit_at(id: [u8], bit: u64) -> bool { id[bit / 8] & mask_of(bit) != 0 }
+
+priv fn set_bit(mut id: [u8; 20], bit: u64, on: bool) {
+    let mask = mask_of(bit)
+    if on { id[bit / 8] = id[bit / 8] | mask } else { id[bit / 8] = id[bit / 8] & (mask ^ 0xff) }
+}
+
+/// Whether an address is on the open internet, rather than in someone's own network.
+priv fn is_public(a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip, .. } => {
+            let bits = ip.bits()
+            let first = bits >> 24
+            !(first == 0 || first == 10 || first == 127 || first >= 224 || bits >> 16 == 0xa9fe
+                || bits >> 20 == 0xac1 || bits >> 16 == 0xc0a8 || bits >> 22 == 0x191)
+        }
+        .V6 { ip, .. } => ip.hi >> 61 == 1
+    }
+}
+
+/// The first bytes of a node id that belong to an address, going by the id's last byte (BEP 42).
+/// It keeps anyone from choosing an id next to a torrent they want to disturb.
+priv fn id_start(a: std.sys.SocketAddr, last: u8) -> u32 {
+    let d = std.bytes.Bytes.new()
+    match a {
+        .V4 { ip, .. } => d.push_u32_be((ip.bits() & 0x030f_3fff) | (last & 7).to_u32() << 29)
+        .V6 { ip, .. } => d.push_u64_be((ip.hi & 0x0103_070f_1f3f_7fff) | (last & 7).to_u64() << 61)
+    }
+    std.hash.crc32c(d) & 0xffff_f800
+}
+
+priv fn id_fits(id: [u8], a: std.sys.SocketAddr) -> bool {
+    let start = (id[0].to_u32() << 24) | (id[1].to_u32() << 16) | (id[2].to_u32() << 8)
+    start & 0xffff_f800 == id_start(a, id[19])
+}
+
+/// Makes a random id fit an address.
+priv fn fit_id(mut id: [u8; 20], a: std.sys.SocketAddr) {
+    let start = id_start(a, id[19])
+    id[0] = (start >> 24).to_u8()
+    id[1] = ((start >> 16) & 0xff).to_u8()
+    id[2] = ((start >> 8) & 0xf8).to_u8() | (id[2] & 7)
+}
+
+/// The 20 bytes for `key` in the dictionary at `at`.
+priv fn hash_in(d: [u8], at: u64, key: [u8]) -> [u8; 20] fails { bloodorrent.bencode.Bad } {
+    let v = bloodorrent.bencode.need(d, at, key)?
+    let t = bloodorrent.bencode.text(d, v)?
+    if t.len() != 20 { fail bloodorrent.bencode.Bad { at: v } }
+    bloodorrent.metainfo.hash_at(t, 0)
+}
+
+/// The number for `key` in the dictionary at `at`, or 0 without it.
+priv fn number_in(d: [u8], at: u64, key: [u8]) -> u64 fails { bloodorrent.bencode.Bad } {
+    if bloodorrent.bencode.find(d, at, key)? is .Some(v) { bloodorrent.bencode.uint(d, v)? } else { 0 }
+}
+
+/// Stands for an address in our tables. Others can't tell which addresses share a place in them.
+/// Of an IPv6 address only the network counts, as anyone can use all of it.
+priv fn Node.mark(n: Node, a: std.sys.SocketAddr) -> u64 {
+    let bits = match a { .V4 { ip, .. } => ip.bits().to_u64(), .V6 { ip, .. } => ip.hi }
+    std.rand.splitmix_mix(bits ^ n.salt)
+}
+
+/// Takes in a packet. Returns whether it was a query that got an answer.
+priv fn Node.receive(mut n: Node, h: Handle, from: std.sys.SocketAddr, d: [u8], now: u64) -> bool fails { bloodorrent.bencode.Bad } {
+    if from.port() == 0 { return false }
+    let kind = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"y")?)?
+    if bloodorrent.wire.same(kind, b"r") {
+        n.on_answer(from, d, now)?
+        return false
+    }
+    if !bloodorrent.wire.same(kind, b"q") || !n.may_ask(from, now) { return false }
+    let name = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"t")?)?
+    if name.len() > MAX_NAME { return false }
+    let answer = try { n.answer(h, from, d, name, now)? } catch {
+        bloodorrent.bencode.Bad { .. } => refusal(name, 203, "malformed query")
+    }
+    if answer.len() > n.budget { return false }
+    n.budget -= answer.len()
+    n.out.push(Packet { to: from, data: answer })
+    true
+}
+
+/// Whether a query from this address may be answered now. The sender of a packet can be forged,
+/// so without limits we could be used to flood someone.
+priv fn Node.may_ask(mut n: Node, from: std.sys.SocketAddr, now: u64) -> bool {
+    let quiet = std.num.min(now.saturating_sub(n.filled), 10 * SECOND)
+    n.budget = std.num.min(n.budget + quiet * ANSWER_RATE / SECOND, ANSWER_BURST)
+    n.filled = now
+    if n.budget == 0 { return false }
+    let mark = n.mark(from)
+    let at = mark % SOURCES
+    let s = n.sources[at]
+    if s.mark != mark { s = Source { mark, left: SOURCE_BURST, at: now } }
+    let more = now.saturating_sub(s.at) / SOURCE_EVERY
+    s.left = std.num.min(s.left + more, SOURCE_BURST)
+    s.at += more * SOURCE_EVERY
+    let ok = s.left > 0
+    if ok { s.left -= 1 }
+    n.sources[at] = s
+    ok
+}
+
+priv fn Node.answer(mut n: Node, h: Handle, from: std.sys.SocketAddr, d: [u8], name: [u8], now: u64) -> std.bytes.Bytes fails { bloodorrent.bencode.Bad } {
+    let method = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, 0, b"q")?)?
+    let a = bloodorrent.bencode.need(d, 0, b"a")?
+    let id = hash_in(d, a, b"id")?
+    let f = bloodorrent.dht.family(from)
+    let out = std.bytes.Bytes.with_capacity(512)
+    // Where we see them, which is how they learn their own address.
+    out.push_str(if f == bloodorrent.dht.V4 { "d2:ip6:" } else { "d2:ip18:" })
+    bloodorrent.dht.push_addr(mut out, from)
+    out.push_str("1:rd2:id20:")
+    out.push_bytes(n.sides[f].table.us)
+    if bloodorrent.wire.same(method, b"find_node") {
+        n.push_closest(mut out, hash_in(d, a, b"target")?, d, a, f)?
+    } else if bloodorrent.wire.same(method, b"get_peers") {
+        let hash = hash_in(d, a, b"info_hash")?
+        n.push_closest(mut out, hash, d, a, f)?
+        out.push_str("5:token8:")
+        out.push_bytes(n.token(from, now / TOKEN_LIFE))
+        n.push_peers(mut out, h.port_for(hash), hash, f, name.len())
+    } else if bloodorrent.wire.same(method, b"announce_peer") {
+        let hash = hash_in(d, a, b"info_hash")?
+        let token = bloodorrent.bencode.text(d, bloodorrent.bencode.need(d, a, b"token")?)?
+        if !n.gave_token(token, from, now) { return refusal(name, 203, "bad token") }
+        // Behind a router, a peer may not know the port others see.
+        let port = if number_in(d, a, b"implied_port")? != 0 { from.port().to_u64() } else { number_in(d, a, b"port")? }
+        if port == 0 || port > 65535 { fail bloodorrent.bencode.Bad { at: a } }
+        remember_peer(mut n.sides[f].torrents, hash, from.with_port(port.to_u16()), now, n.rng.next())
+    } else if !bloodorrent.wire.same(method, b"ping") {
+        return refusal(name, 204, "unknown method")
+    }
+    // Those that only ask don't want to be asked.
+    if number_in(d, 0, b"ro")? == 0 { n.heard_from(bloodorrent.dht.Contact { id, addr: from }, now) }
+    out.push_str("e1:t${name.len()}:")
+    out.push_bytes(name)
+    out.push_str("1:y1:re")
+    out
+}
+
+priv fn refusal(name: [u8], code: u64, why: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d1:eli${code}e${why.len()}:${why}e1:t${name.len()}:")
+    out.push_bytes(name)
+    out.push_str("1:y1:ee")
+    out
+}
+
+/// Adds the nodes closest to `target`, of the families the query wants: its own if it doesn't say.
+priv fn Node.push_closest(n: Node, mut out: std.bytes.Bytes, target: [u8; 20], d: [u8], args: u64, own: u64) fails { bloodorrent.bencode.Bad } {
+    let wanted: [bool; 2] = [own == bloodorrent.dht.V4, own == bloodorrent.dht.V6]
+    if bloodorrent.bencode.find(d, args, b"want")? is .Some(at) {
+        wanted = [false, false]
+        for w in bloodorrent.bencode.items(d, at)? {
+            let family = bloodorrent.bencode.text(d, w)?
+            if bloodorrent.wire.same(family, b"n4") { wanted[bloodorrent.dht.V4] = true }
+            if bloodorrent.wire.same(family, b"n6") { wanted[bloodorrent.dht.V6] = true }
+        }
+    }
+    let list = std.bytes.Bytes.new()
+    for f in 0..2 {
+        if !wanted[f] { continue }
+        list.clear()
+        for c in n.sides[f].table.closest(target, BUCKET) { bloodorrent.dht.push_contact(mut list, c.id, c.addr) }
+        out.push_str(if f == bloodorrent.dht.V4 { "5:nodes" } else { "6:nodes6" })
+        out.push_str("${list.len()}:")
+        out.push_bytes(list)
+    }
+}
+
+/// Adds peers of the torrent, ourselves first if `our_port` isn't 0, as many as fit.
+priv fn Node.push_peers(mut n: Node, mut out: std.bytes.Bytes, our_port: u16, hash: [u8], f: u64, name_len: u64) {
+    let size: u64 = if f == bloodorrent.dht.V4 { 6 } else { 18 }
+    let head = "$size:"
+    // The start and end of the list, and what follows it.
+    let room = MAX_ANSWER.saturating_sub(out.len() + name_len + 24) / (head.len() + size)
+    let us: Option<std.sys.SocketAddr> = if our_port != 0 { n.sides[f].outside } else { .None }
+    let i = n.sides[f].torrents.find_index { t => bloodorrent.wire.same(t.hash, hash) }
+    if room == 0 || (us is .None && i is .None) { return }
+    out.push_str("6:valuesl")
+    if us is .Some(a) {
+        out.push_str(head)
+        bloodorrent.dht.push_addr(mut out, a.with_port(our_port))
+        room -= 1
+    }
+    if i is .Some(k) {
+        // From a random one on, so that all are told about in turn.
+        let count = n.sides[f].torrents[k].peers.len()
+        let first = n.rng.below(count)
+        for j in 0..std.num.min(count, room) {
+            out.push_str(head)
+            bloodorrent.dht.push_addr(mut out, n.sides[f].torrents[k].peers[(first + j) % count].addr)
+        }
+    }
+    out.push_str("e")
+}
+
+/// Proves that whoever announces gets packets at the address they announce for. `period` counts
+/// the token lifetimes; the token of the one before is still taken.
+priv fn Node.token(n: Node, from: std.sys.SocketAddr, period: u64) -> [u8; 8] {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(n.secret)
+    d.push_u64_be(period)
+    bloodorrent.dht.push_addr(mut d, from.with_port(0))
+    let hash = std.crypto.sha1(d)
+    let token: [u8; 8] = [0; 8]
+    for i in 0..8 { token[i] = hash[i] }
+    token
+}
+
+priv fn Node.gave_token(n: Node, token: [u8], from: std.sys.SocketAddr, now: u64) -> bool {
+    let period = now / TOKEN_LIFE
+    bloodorrent.wire.same(token, n.token(from, period)) || (period > 0 && bloodorrent.wire.same(token, n.token(from, period - 1)))
+}
+
+/// Remembers that `addr` has the torrent. When a list is full, the least useful makes room.
+priv fn remember_peer(mut torrents: Vec<Torrent>, hash: [u8; 20], addr: std.sys.SocketAddr, now: u64, dice: u64) {
+    let new = Peer { addr, at: now }
+    let .Some(i) = torrents.find_index({ t => bloodorrent.wire.same(t.hash, hash) }) else {
+        if torrents.len() >= MAX_TORRENTS {
+            // The one with the fewest peers, starting anywhere so that it isn't always the first.
+            let least = dice % torrents.len()
+            for k in 0..torrents.len() { if torrents[k].peers.len() < torrents[least].peers.len() { least = k } }
+            let _ = try torrents.swap_remove(least)
+        }
+        torrents.push(Torrent { hash, peers: [new] })
+        return
+    }
+    let oldest: Option<u64> = .None
+    let oldest_there: Option<u64> = .None
+    let there: u64 = 0
+    for k in 0..torrents[i].peers.len() {
+        let p = torrents[i].peers[k]
+        if p.addr == addr {
+            torrents[i].peers[k] = new
+            return
+        }
+        if is_older(torrents[i].peers, k, oldest) { oldest = .Some(k) }
+        if p.addr.ip() != addr.ip() { continue }
+        there += 1
+        if is_older(torrents[i].peers, k, oldest_there) { oldest_there = .Some(k) }
+    }
+    let replaced: Option<u64> = if there >= MAX_PER_ADDRESS { oldest_there } else if torrents[i].peers.len() >= MAX_PEERS { oldest } else { .None }
+    if replaced is .Some(k) { torrents[i].peers[k] = new } else { torrents[i].peers.push(new) }
+}
+
+priv fn is_older(peers: Vec<Peer>, k: u64, than: Option<u64>) -> bool {
+    if than is .Some(o) { peers[k].at < peers[o].at } else { true }
+}
+
+/// Notes that a node asked us something. It only gets in the table once it answers a question
+/// itself, as the address could be forged.
+priv fn Node.heard_from(mut n: Node, who: bloodorrent.dht.Contact, now: u64) {
+    let f = bloodorrent.dht.family(who.addr)
+    let i = n.sides[f].table.bucket_of(who.id)
+    for e in mut n.sides[f].table.buckets[i] {
+        if e.who.addr == who.addr && bloodorrent.wire.same(e.who.id, who.id) {
+            e.seen = now
+            return
+        }
+    }
+    n.consider(who, now)
+}
+
+/// Asks a node we heard of if the table has room for it. Its answer puts it there, and the
+/// nodes it tells us about are considered in turn, which leads to our neighbours.
+priv fn Node.consider(mut n: Node, who: bloodorrent.dht.Contact, now: u64) {
+    let f = bloodorrent.dht.family(who.addr)
+    if n.sides[f].asked.len() >= MAX_ASKED || !n.sides[f].table.wants(who.id) { return }
+    let mark = std.rand.splitmix_mix(n.mark(who.addr) ^ who.addr.port().to_u64())
+    let at = mark % SOURCES
+    if n.sides[f].tried[at] == mark { return }
+    n.sides[f].tried[at] = mark
+    n.ask(who.addr, n.sides[f].table.us, now, false)
+}
+
+/// Asks a node for the nodes closest to `target`, unless it still owes us an answer.
+priv fn Node.ask(mut n: Node, to: std.sys.SocketAddr, target: [u8; 20], now: u64, entrance: bool) {
+    let f = bloodorrent.dht.family(to)
+    if (n.sides[f].asked.any { a => a.addr == to }) { return }
+    let number = (n.rng.next() >> 48).to_u16()
+    let args = std.bytes.Bytes.new()
+    args.push_str("6:target20:")
+    args.push_bytes(target)
+    if n.sides[bloodorrent.dht.V6].on { args.push_str(bloodorrent.dht.WANT_BOTH) }
+    n.out.push(Packet { to, data: bloodorrent.dht.query(n.sides[f].table.us, "find_node", args, number, false) })
+    n.sides[f].asked.push(Asked { addr: to, number, at: now, entrance })
+    // Its answer, or that there's none, is looked at soon.
+    n.next_tick = std.num.min(n.next_tick, now + TICK_BUSY)
+}
+
+priv fn Node.on_answer(mut n: Node, from: std.sys.SocketAddr, d: [u8], now: u64) fails { bloodorrent.bencode.Bad } {
+    let f = bloodorrent.dht.family(from)
+    let number = bloodorrent.dht.number_of(d)? ?? return
+    let .Some(i) = n.sides[f].asked.find_index({ a => a.number == number && a.addr == from }) else { return }
+    let r = bloodorrent.bencode.need(d, 0, b"r")?
+    let id = hash_in(d, r, b"id")?
+    let told = bloodorrent.dht.read_nodes(d, r)?
+    let entrance = n.sides[f].asked[i].entrance
+    let _ = try n.sides[f].asked.swap_remove(i)
+    if bloodorrent.bencode.find(d, 0, b"ip")? is .Some(at) { n.count_vote(from, bloodorrent.bencode.text(d, at)?, now) }
+    if !entrance { n.sides[f].table.add(bloodorrent.dht.Contact { id, addr: from }, now) }
+    for k in 0..std.num.min(told.len(), MAX_TOLD) {
+        // Nobody out there can make us send packets into our own network.
+        if is_public(from) && !is_public(told[k].addr) { continue }
+        if n.sides[bloodorrent.dht.family(told[k].addr)].on { n.consider(told[k], now) }
+    }
+}
+
+/// Counts where `from` sees us, as a compact address. If most agree, that's our address, and our
+/// id has to fit it.
+priv fn Node.count_vote(mut n: Node, from: std.sys.SocketAddr, compact: [u8], now: u64) {
+    let f = bloodorrent.dht.family(from)
+    let seen: Vec<std.sys.SocketAddr> = []
+    if f == bloodorrent.dht.V4 && compact.len() == 6 { bloodorrent.wire.push_peers(mut seen, compact) }
+    if f == bloodorrent.dht.V6 && compact.len() == 18 { bloodorrent.wire.push_peers6(mut seen, compact) }
+    if seen.is_empty() { return }
+    let vote = Vote { from: from.with_port(0), seen: seen[0].with_port(0) }
+    n.sides[f].votes.retain { v => v.from != vote.from }
+    if n.sides[f].votes.len() >= MAX_VOTES { n.sides[f].votes.drop_front(1) }
+    n.sides[f].votes.push(vote)
+    let agree = n.sides[f].votes.count { v => v.seen == vote.seen }
+    if agree < MIN_VOTES || agree * 2 <= n.sides[f].votes.len() { return }
+    n.sides[f].outside = .Some(vote.seen)
+    if is_public(vote.seen) && !id_fits(n.sides[f].table.us, vote.seen) { n.change_id(f, vote.seen, now) }
+}
+
+/// Takes an id that fits our address. The nodes we know move to their new buckets.
+priv fn Node.change_id(mut n: Node, f: u64, outside: std.sys.SocketAddr, now: u64) {
+    let id = random_id(mut n.rng)
+    fit_id(mut id, outside)
+    let old = std.mem.replace(mut n.sides[f].table, new_table(id))
+    for b in old.buckets { for e in b { n.sides[f].table.place(e) } }
+    // Others near the new id aren't known yet.
+    n.next_search = now
+    n.next_tick = now
+}
+
+/// What has to be done from time to time.
+priv fn Node.tick(mut n: Node, now: u64) {
+    n.next_tick = now + TICK
+    for f in 0..2 {
+        n.give_up(f, now)
+        n.check_quiet(f, now)
+        for t in mut n.sides[f].torrents { t.peers.retain { p => now.saturating_sub(p.at) < PEER_LIFE } }
+        n.sides[f].torrents.retain { t => !t.peers.is_empty() }
+    }
+    if now >= n.next_search {
+        n.next_search = now + QUIET
+        for f in 0..2 {
+            for m in mut n.sides[f].tried { m = 0 }
+            let us = n.sides[f].table.us
+            for c in n.sides[f].table.closest(us, BUCKET) { n.ask(c.addr, us, now, false) }
+        }
+    }
+    for _ in 0..MAX_ASKED / 2 {
+        let c = n.starters.try_pop() ?? break
+        if n.sides[bloodorrent.dht.family(c.addr)].on { n.consider(c, now) }
+    }
+    let waiting = !n.starters.is_empty() || !n.sides[0].asked.is_empty() || !n.sides[1].asked.is_empty()
+    if waiting { n.next_tick = now + TICK_BUSY }
+}
+
+/// Stops waiting for answers that take too long.
+priv fn Node.give_up(mut n: Node, f: u64, now: u64) {
+    let i: u64 = 0
+    while i < n.sides[f].asked.len() {
+        let a = n.sides[f].asked[i]
+        if now.saturating_sub(a.at) < ANSWER_TIMEOUT {
+            i += 1
+            continue
+        }
+        let _ = try n.sides[f].asked.swap_remove(i)
+        n.sides[f].table.fail_at(a.addr)
+    }
+}
+
+/// Asks nodes that were quiet for long if they're still there. The question is for a random id in
+/// their bucket, whose answers fill it up again.
+priv fn Node.check_quiet(mut n: Node, f: u64, now: u64) {
+    let left = CHECKS
+    for i in 0..n.sides[f].table.buckets.len() {
+        for k in 0..n.sides[f].table.buckets[i].len() {
+            if left == 0 { return }
+            let e = n.sides[f].table.buckets[i][k]
+            let quiet = e.failures > 0 || now.saturating_sub(e.seen) >= QUIET
+            if !quiet || (e.asked != 0 && now.saturating_sub(e.asked) < ASK_AGAIN) { continue }
+            n.sides[f].table.buckets[i][k].asked = now
+            let target = n.sides[f].table.id_in(i, mut n.rng)
+            n.ask(e.who.addr, target, now, false)
+            left -= 1
+        }
+    }
+}
+
+priv fn at_v4(a: u8, b: u8, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([80, 1, a, b]), port) }
+priv fn at_v6(last: u64, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0x2001_0db8_0000_0000 + last, lo: 1 }, port) }
+
+priv fn sample() -> Node { new_node(b"0123456789abcdefghijklmnopqrstuvwxyz0123456789ab") }
+
+/// A query with an id made of `who`, named `aa`.
+priv fn ask_as(who: u8, method: str, args: [u8]) -> std.bytes.Bytes {
+    let id: [u8; 20] = [who; 20]
+    bloodorrent.dht.query(id, method, args, 0x6161, false)
+}
+
+/// Gives the node a packet, and returns what it sends back to its sender.
+priv fn exchange(mut n: Node, h: Handle, from: std.sys.SocketAddr, d: [u8], now: u64) -> std.bytes.Bytes {
+    n.out.clear()
+    let _ = try n.receive(h, from, d, now)
+    // A question of its own may come before the answer.
+    let answer = std.bytes.Bytes.new()
+    for p in n.out { if p.to == from { answer = p.data.clone() } }
+    answer
+}
+
+/// Answers the last question the node asked `from`.
+priv fn answer_as(mut n: Node, h: Handle, from: std.sys.SocketAddr, who: [u8], more: [u8], now: u64) {
+    let number: u16 = 0
+    for a in n.sides[bloodorrent.dht.family(from)].asked { if a.addr == from { number = a.number } }
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(b"d")
+    d.push_bytes(more)
+    d.push_bytes(b"1:rd2:id20:")
+    d.push_bytes(who)
+    d.push_bytes(b"e1:t2:")
+    d.push_u16_be(number)
+    d.push_bytes(b"1:y1:re")
+    let _ = try n.receive(h, from, d, now)
+}
+
+priv fn args_for(hash: [u8], rest: [u8]) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    a.push_str("9:info_hash20:")
+    a.push_bytes(hash)
+    a.push_bytes(rest)
+    a
+}
+
+/// The entry of an answer's `r`.
+priv fn part(d: [u8], key: [u8]) -> [u8] fails { bloodorrent.bencode.Bad } {
+    let r = bloodorrent.bencode.need(d, 0, b"r")?
+    let at = bloodorrent.bencode.need(d, r, key)?
+    d[at..bloodorrent.bencode.skip(d, at)?]
+}
+
+/// Announces with a fresh token.
+priv fn announce_as(mut n: Node, h: Handle, from: std.sys.SocketAddr, hash: [u8], now: u64) -> std.bytes.Bytes fails { bloodorrent.bencode.Bad } {
+    let answer = exchange(mut n, h, from, ask_as(9, "get_peers", args_for(hash, b"")), now)
+    let rest = std.bytes.Bytes.new()
+    rest.push_str("4:porti700e5:token")
+    rest.push_bytes(part(answer, b"token")?)
+    exchange(mut n, h, from, ask_as(9, "announce_peer", args_for(hash, rest)), now)
+}
+
+test "ids fit addresses as in BEP 42" {
+    let known: Vec<([u8; 4], u8, [u8; 3])> = [
+        ([124, 31, 75, 21], 1, [0x5f, 0xbf, 0xb8]), ([21, 75, 31, 124], 86, [0x5a, 0x3c, 0xe8]), ([65, 23, 51, 170], 22, [0xa5, 0xd4, 0x30]),
+        ([84, 124, 73, 14], 65, [0x1b, 0x03, 0x20]), ([43, 213, 53, 83], 90, [0xe5, 0x6f, 0x68]),
+    ]
+    for (ip, last, start) in known {
+        let a = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(ip), 1)
+        let id: [u8; 20] = [0; 20]
+        id[19] = last
+        assert !id_fits(id, a)
+        fit_id(mut id, a)
+        assert bloodorrent.wire.same(id[..3], start) && id_fits(id, a)
+    }
+}
+
+test "buckets keep eight nodes that answer, and split only near us" {
+    let us: [u8; 20] = [0; 20]
+    let t = new_table(us)
+    for i in 0..64u64 {
+        let id: [u8; 20] = [0; 20]
+        id[0] = 0x80
+        id[1] = i.to_u8()
+        t.add(bloodorrent.dht.Contact { id, addr: at_v4(1, i.to_u8(), 1) }, 1)
+        // These get ever closer to us.
+        let near: [u8; 20] = [0; 20]
+        set_bit(mut near, i, true)
+        t.add(bloodorrent.dht.Contact { id: near, addr: at_v4(2, i.to_u8(), 1) }, 1)
+    }
+    assert t.buckets[0].len() == BUCKET && t.len() == BUCKET + 63
+    for i in 0..t.buckets.len() { for e in t.buckets[i] { assert t.bucket_of(e.who.id) == i && t.buckets[i].len() <= BUCKET } }
+    let far: [u8; 20] = [0xff; 20]
+    assert !t.wants(far) && !t.wants(us)
+    // The same machine again, with another id and port.
+    let twin: [u8; 20] = [0x01; 20]
+    let before = t.len()
+    t.add(bloodorrent.dht.Contact { id: twin, addr: at_v4(2, 30, 2) }, 1)
+    assert t.len() == before
+    // One that stops answering makes room.
+    let gone = t.buckets[0][3].who
+    t.fail_at(gone.addr)
+    assert t.wants(far) && !(t.closest(gone.id, 8).any { c => c.addr == gone.addr })
+    t.add(bloodorrent.dht.Contact { id: far, addr: at_v4(3, 1, 1) }, 2)
+    assert t.buckets[0].len() == BUCKET && t.closest(far, 1)[0].addr == at_v4(3, 1, 1)
+    let rng = std.rand.seeded(1)
+    for i in 0..t.buckets.len() { assert t.bucket_of(t.id_in(i, mut rng)) == i }
+}
+
+test "a node that asks us is in the table once it has answered" {
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let n = sample()
+    let who: [u8; 20] = [7; 20]
+    let a = at_v4(1, 1, 5000)
+    let pong = exchange(mut n, h, a, ask_as(7, "ping", b""), SECOND)
+    assert bloodorrent.wire.same(pong.view_range(0, 16), b"d2:ip6:\x50\x01\x01\x01\x13\x881:r")
+    assert bloodorrent.bencode.skip(pong, 0)? == pong.len() && n.sides[0].table.len() == 0 && n.sides[0].asked.len() == 1
+    // An answer from elsewhere doesn't count.
+    answer_as(mut n, h, at_v4(1, 2, 5000), who, b"", SECOND)
+    assert n.sides[0].table.len() == 0
+    answer_as(mut n, h, a, who, b"", SECOND)
+    assert n.sides[0].table.len() == 1 && n.sides[0].asked.is_empty()
+    // Those that only ask are left alone.
+    let _ = exchange(mut n, h, at_v4(1, 3, 5000), bloodorrent.dht.query(id_with(8), "ping", b"", 1, true), SECOND)
+    assert n.sides[0].asked.is_empty()
+    // Once it's quiet it's asked again, and forgotten after it failed often enough.
+    let now = SECOND
+    let asked: u64 = 0
+    for _ in 0..40 {
+        now += MINUTE
+        n.out.clear()
+        n.tick(now)
+        n.tick(now + ANSWER_TIMEOUT)
+        asked += n.out.len()
+    }
+    assert n.sides[0].table.len() == 0 && asked == MAX_FAILURES
+}
+
+priv fn id_with(x: u8) -> [u8; 20] { [x; 20] }
+
+test "find_node gives the closest nodes of the families asked for" {
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let n = sample()
+    for i in 1..=20u8 {
+        n.sides[0].table.add(bloodorrent.dht.Contact { id: id_with(i), addr: at_v4(1, i, 1) }, 1)
+        n.sides[1].table.add(bloodorrent.dht.Contact { id: id_with(i), addr: at_v6(i.to_u64(), 1) }, 1)
+    }
+    let args = std.bytes.Bytes.new()
+    args.push_str("6:target20:")
+    args.push_bytes(id_with(5))
+    let own = exchange(mut n, h, at_v4(9, 9, 1), ask_as(200, "find_node", args), 1)
+    let nodes = bloodorrent.dht.read_nodes(own, bloodorrent.bencode.need(own, 0, b"r")?)?
+    assert nodes.len() == BUCKET && nodes[0].addr == at_v4(1, 5, 1)
+    let own6 = exchange(mut n, h, at_v6(99, 1), ask_as(200, "find_node", args), 1)
+    let nodes6 = bloodorrent.dht.read_nodes(own6, bloodorrent.bencode.need(own6, 0, b"r")?)?
+    assert nodes6.len() == BUCKET && nodes6[0].addr == at_v6(5, 1)
+    args.push_str(bloodorrent.dht.WANT_BOTH)
+    let both = exchange(mut n, h, at_v4(9, 9, 1), ask_as(200, "find_node", args), 1)
+    assert bloodorrent.dht.read_nodes(both, bloodorrent.bencode.need(both, 0, b"r")?)?.len() == 2 * BUCKET && both.len() <= MAX_ANSWER
+}
+
+test "announced peers are handed out, by family, until they expire" {
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let n = sample()
+    let hash = id_with(3)
+    assert !announce_as(mut n, h, at_v4(1, 1, 9), hash, SECOND)?.is_empty()
+    let _ = announce_as(mut n, h, at_v6(1, 9), hash, SECOND)?
+    let want = args_for(hash, b"")
+    let answer = exchange(mut n, h, at_v4(1, 2, 9), ask_as(1, "get_peers", want), SECOND)
+    assert bloodorrent.wire.same(part(answer, b"values")?, b"l6:\x50\x01\x01\x01\x02\xbce")
+    let answer6 = exchange(mut n, h, at_v6(2, 9), ask_as(1, "get_peers", want), SECOND)
+    assert part(answer6, b"values")?.len() == 23
+    n.tick(PEER_LIFE + 2 * SECOND)
+    assert n.sides[0].torrents.is_empty() && n.sides[1].torrents.is_empty()
+}
+
+test "our own torrents are told about once others said where we are" {
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let n = sample()
+    let hash = id_with(3)
+    h.add(hash, 6000)
+    h.add(hash, 6881)
+    let want = ask_as(1, "get_peers", args_for(hash, b""))
+    let before = exchange(mut n, h, at_v4(9, 1, 9), want, SECOND)
+    assert (try part(before, b"values")).is_err()
+    let old = n.sides[0].table.us
+    // One liar among six.
+    for i in 1..=6u8 {
+        n.ask(at_v4(1, i, 1), hash, SECOND, false)
+        answer_as(mut n, h, at_v4(1, i, 1), id_with(i), if i == 2 { b"2:ip6:\x51\x01\x01\x09\x00\x07" } else { b"2:ip6:\x50\x09\x09\x09\x00\x07" }, SECOND)
+    }
+    assert id_fits(n.sides[0].table.us, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([80, 9, 9, 9]), 1))
+    assert !bloodorrent.wire.same(old, n.sides[0].table.us) && n.sides[0].table.len() == 6
+    let after = exchange(mut n, h, at_v4(9, 1, 9), want, SECOND)
+    assert bloodorrent.wire.same(part(after, b"values")?, b"l6:\x50\x09\x09\x09\x1a\xe1e")
+    h.remove(hash)
+    let gone = exchange(mut n, h, at_v4(9, 1, 9), want, SECOND)
+    assert (try part(gone, b"values")).is_err()
+}
+
+test "tokens belong to an address, and expire" {
+    let n = sample()
+    let a = at_v4(1, 1, 9)
+    let now = 100 * MINUTE
+    let token = n.token(a, now / TOKEN_LIFE)
+    assert n.gave_token(token, a, now) && n.gave_token(token, a.with_port(10), now + TOKEN_LIFE)
+    assert !n.gave_token(token, a, now + 2 * TOKEN_LIFE) && !n.gave_token(token, at_v4(1, 2, 9), now) && !n.gave_token(b"", a, now)
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let no = exchange(mut n, h, a, ask_as(1, "announce_peer", args_for(id_with(3), b"4:porti1e5:token2:xx")), now)
+    assert bloodorrent.wire.same(no, b"d1:eli203e9:bad tokene1:t2:aa1:y1:ee") && n.sides[0].torrents.is_empty()
+}
+
+test "lists of peers and torrents stay small, and answers fit a packet" {
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let n = sample()
+    let hash = id_with(3)
+    for i in 0..1000u64 { remember_peer(mut n.sides[1].torrents, hash, at_v6(i, 7), i, 0) }
+    for i in 0..9u16 { remember_peer(mut n.sides[1].torrents, hash, at_v6(5000, i), 2000, 0) }
+    assert n.sides[1].torrents[0].peers.len() == MAX_PEERS
+    assert n.sides[1].torrents[0].peers.count { p => p.at == 2000 } == MAX_PER_ADDRESS
+    for i in 1..=20u8 { n.sides[1].table.add(bloodorrent.dht.Contact { id: id_with(i), addr: at_v6(i.to_u64(), 1) }, 1) }
+    let answer = exchange(mut n, h, at_v6(9, 9), ask_as(1, "get_peers", args_for(hash, b"")), 1)
+    assert answer.len() > MAX_ANSWER - 60 && answer.len() <= MAX_ANSWER && bloodorrent.bencode.skip(answer, 0)? == answer.len()
+    for i in 0..3000u64 {
+        let other = id_with(4)
+        other[0] = (i / 256).to_u8()
+        other[1] = (i % 256).to_u8()
+        remember_peer(mut n.sides[1].torrents, other, at_v6(i, 7), 5000, i)
+    }
+    assert n.sides[1].torrents.len() == MAX_TORRENTS && n.sides[1].torrents.any { t => bloodorrent.wire.same(t.hash, hash) }
+}
+
+test "nobody gets more answers than the limits allow" {
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let n = sample()
+    let ping = ask_as(1, "ping", b"")
+    let count: u64 = 0
+    for _ in 0..200 { if (try n.receive(h, at_v4(1, 1, 9), ping, SECOND)) is .Ok(true) { count += 1 } }
+    assert count == SOURCE_BURST
+    // Another address, and the same one a second later.
+    assert (try n.receive(h, at_v4(1, 2, 9), ping, SECOND)) is .Ok(true)
+    count = 0
+    for _ in 0..200 { if (try n.receive(h, at_v4(1, 1, 9), ping, 2 * SECOND)) is .Ok(true) { count += 1 } }
+    assert count == 5
+    // Many forged addresses for 10 seconds.
+    n.out.clear()
+    let sent: u64 = 0
+    for i in 0..60_000u64 {
+        n.out.clear()
+        if (try n.receive(h, at_v4((i / 250).to_u8(), (i % 250).to_u8(), 9), ping, 2 * SECOND + i * SECOND / 6000)) is .Ok(true) { sent += n.out[n.out.len() - 1].data.len() }
+    }
+    assert sent <= ANSWER_BURST + 10 * ANSWER_RATE + MAX_ANSWER && n.sides[0].asked.len() <= MAX_ASKED
+}
+
+test "broken packets get an error at most, and never stop the node" {
+    let h = Handle.new()
+    defer Handle.close(move h)
+    let n = sample()
+    let a = at_v4(1, 1, 9)
+    let bad = exchange(mut n, h, a, b"d1:ad2:id3:abce1:q4:ping1:t1:x1:y1:qe", SECOND)
+    assert bloodorrent.wire.same(bad, b"d1:eli203e15:malformed querye1:t1:x1:y1:ee")
+    let unknown = exchange(mut n, h, a, ask_as(1, "vote", b""), SECOND)
+    assert bloodorrent.wire.same(unknown, b"d1:eli204e14:unknown methode1:t2:aa1:y1:ee")
+    assert exchange(mut n, h, a, b"garbage", SECOND).is_empty() && exchange(mut n, h, a, b"", SECOND).is_empty()
+    // Every kind of message, cut short and with changed bytes.
+    let token = n.token(a, 0)
+    let rest = std.bytes.Bytes.new()
+    rest.push_str("12:implied_porti1e4:porti99999999999e5:token8:")
+    rest.push_bytes(token)
+    n.ask(a, id_with(1), SECOND, false)
+    let number = n.sides[0].asked[n.sides[0].asked.len() - 1].number
+    let answer = std.bytes.Bytes.new()
+    answer.push_bytes(b"d2:ip6:abcdef1:rd2:id20:aaaaaaaaaaaaaaaaaaaa5:nodes26:bbbbbbbbbbbbbbbbbbbbccccdde1:t2:")
+    answer.push_u16_be(number)
+    answer.push_bytes(b"1:y1:re")
+    let kinds = [ask_as(1, "announce_peer", args_for(id_with(3), rest)), ask_as(1, "get_peers", args_for(id_with(3), b"4:wantl2:n42:n6e")), move answer]
+    let rng = std.rand.seeded(5)
+    let now = SECOND
+    for k in kinds {
+        for i in 0..4000u64 {
+            now += SECOND
+            let d = k.view_range(0, if i < k.len() { i } else { k.len() }).to_vec()
+            if i >= k.len() { for _ in 0..1 + i % 3 { d[rng.below(d.len())] = (rng.next() >> 56).to_u8() } }
+            n.out.clear()
+            let _ = try n.receive(h, at_v4(2, (i % 200).to_u8(), 9), d, now)
+            let _ = try n.receive(h, a, d, now)
+            for p in n.out { assert bloodorrent.bencode.skip(p.data, 0)? == p.data.len() && p.data.len() <= MAX_ANSWER }
+        }
+    }
+}
+
+test "what a node learned is there in the next run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("dht-node")?
+        let n = sample()
+        save(n, path)
+        assert !std.sys.Fs.exists(path)?
+        n.sides[0].table.add(bloodorrent.dht.Contact { id: id_with(1), addr: at_v4(1, 1, 1) }, 1)
+        n.sides[1].table.add(bloodorrent.dht.Contact { id: id_with(2), addr: at_v6(2, 2) }, 1)
+        save(n, path)
+        let next = new_node(b"another seed for this run, 48 bytes long.........")
+        restore(mut next, std.sys.Fs.read(path)?)
+        for f in 0..2 { assert bloodorrent.wire.same(next.sides[f].table.us, n.sides[f].table.us) }
+        assert next.starters.len() == 2 && next.starters[1].addr == at_v6(2, 2)
+    }
+}

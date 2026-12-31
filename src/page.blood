@@ -1,0 +1,868 @@
+/// The page that browsers get from `remote.serve`: one file without any outside parts. Its style
+/// and script are let in by their hashes, so inline `style` attributes and event handlers don't
+/// work. Names from torrents and peers only ever become text, never markup.
+namespace bloodorrent.page
+
+pub const PAGE: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#131215" media="(prefers-color-scheme: dark)">
+<title>bloodorrent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 250 250'%3E%3Cpath fill='%23dc2440' d='M116 18a10.5 10.5 0 0 1 18 0C160 60 207 105 207 151a82 82 0 0 1-164 0C43 105 90 60 116 18Z'/%3E%3Cpath d='M125 98v78M91 146l34 34 34-34' fill='none' stroke='%23fff' stroke-width='17' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #f5f5f7; --surface: #fff; --raised: #ececf0; --ink: #1c1b1f; --muted: #67646e; --line: #e1e0e5;
+  --accent: #dc2440; --accent-text: #c81d38; --tint: #dc244014; --good: #1b7a49; --wait: #8a5a00; --up: #5d6b8a;
+  --shadow: 0 12px 40px #1c1b1f2e;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--bg);
+  -webkit-text-size-adjust: 100%;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #131215; --surface: #1b1a1e; --raised: #29272d; --ink: #ecebef; --muted: #a19da9; --line: #302e35;
+    --accent-text: #ff6b80; --tint: #dc24402b; --good: #55c78f; --wait: #e2b04a; --up: #93a4cc;
+    --shadow: 0 12px 40px #000a;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body { height: 100dvh; display: flex; flex-direction: column; font-variant-numeric: tabular-nums; overflow: hidden; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button, select { cursor: pointer; }
+button:disabled { opacity: .4; cursor: default; }
+svg { display: block; }
+.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+.muted { color: var(--muted); }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 36px; padding: 0 13px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--ink); white-space: nowrap; }
+.btn.main { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.btn.bare { background: none; border-color: transparent; }
+.btn.icon { width: 36px; padding: 0; }
+@media (hover: hover) {
+  .btn:hover:enabled { background: var(--raised); }
+  .btn.main:hover:enabled { background: #c01c36; }
+}
+input:not([type=checkbox], [type=radio]), select, textarea { width: 100%; min-height: 36px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+textarea { resize: vertical; min-height: 84px; }
+select { appearance: none; padding-right: 30px; text-overflow: ellipsis; background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%23888' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.500 4.500 3.500 3.500 3.500-3.500'/%3E%3C/svg%3E") no-repeat right 10px center; }
+::placeholder { color: var(--muted); opacity: 1; }
+input[type=checkbox], input[type=radio] { width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
+
+header { display: flex; align-items: center; gap: 10px; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; }
+.logo { overflow: hidden; margin-right: auto; flex: none; }
+.logo svg { height: 31px; width: 149px; }
+#speeds b { font-weight: 600; }
+#speeds .i { width: 16px; height: 16px; }
+#speeds .down { color: var(--accent-text); }
+#speeds .up { color: var(--up); }
+
+#notice { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 8px 16px; background: var(--accent); color: #fff; font-weight: 500; margin-bottom: 10px; }
+#notice button { background: none; border: 0; padding: 4px; text-decoration: underline; text-underline-offset: 3px; outline-color: #fff; }
+
+.tools { display: flex; align-items: center; gap: 8px; padding: 0 16px 10px; }
+#kinds { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; flex: 1; margin: -3px; padding: 3px; }
+#kinds button { border: 0; background: none; border-radius: 9px; min-height: 34px; padding: 0 11px; color: var(--muted); white-space: nowrap; }
+#kinds button[aria-pressed=true] { background: var(--tint); color: var(--accent-text); font-weight: 600; }
+#find { flex: 0 1 230px; }
+#sort { width: 158px; flex: none; }
+
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 0 16px; }
+main.split { grid-template-columns: minmax(0, 1fr) minmax(380px, 38%); }
+#left { min-height: 0; display: flex; flex-direction: column; container-type: inline-size; }
+.stale { opacity: .5; }
+#list { list-style: none; padding: 0; overflow-y: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
+#left footer { display: flex; justify-content: space-between; gap: 12px; padding: 8px 4px calc(10px + env(safe-area-inset-bottom)); font-size: 13px; color: var(--muted); margin-top: auto; }
+#version { white-space: nowrap; }
+#space { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.row { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 2px 12px; align-items: center; padding: 11px 14px 11px 10px; position: relative; }
+.row + .row { border-top: 1px solid var(--line); }
+.row.open { background: var(--tint); }
+.row > * { grid-column: 2; }
+.row > .btn { grid-column: 1; z-index: 1; grid-row: 1 / span 4; }
+.name { border: 0; background: none; padding: 0; text-align: left; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; outline: 0; }
+.name::after { content: ""; position: absolute; inset: 0; }
+.name:focus-visible::after { outline: 2px solid var(--accent-text); outline-offset: -3px; border-radius: 12px; }
+@media (hover: hover) { .row:not(.open):hover { background: color-mix(in srgb, var(--raised) 45%, transparent); } }
+.bar { height: 4px; border-radius: 2px; background: var(--raised); overflow: hidden; margin: 4px 0; }
+.bar i { display: block; height: 100%; border-radius: 2px; background: var(--accent); transform-origin: left; }
+[data-kind=Seeding] .bar i, [data-kind=Done] .bar i { background: var(--good); }
+[data-kind=Paused] .bar i, [data-kind=Waiting] .bar i, [data-kind=Checking] .bar i { background: var(--muted); }
+.doing { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--muted); }
+[data-kind=Seeding] .doing b, [data-kind=Done] .doing b { color: var(--good); }
+[data-kind=Waiting] .doing b, [data-kind=Checking] .doing b { color: var(--wait); }
+[data-kind=Failed] .doing b { color: var(--accent-text); }
+.doing b { font-weight: 550; }
+.nums { display: flex; flex-wrap: wrap; gap: 0 12px; font-size: 13px; color: var(--muted); grid-column: 2; white-space: nowrap; }
+.nums span:empty, .nums .zero { display: none; }
+.nums .down:not(.zero) { color: var(--accent-text); }
+.nums .up:not(.zero) { color: var(--up); }
+.cols { display: none; }
+@container (min-width: 700px) {
+  .cols, .row { grid-template-columns: 36px minmax(0, 1fr) 380px; }
+  .row { gap: 2px 14px; }
+  .row > .btn { grid-row: 1 / span 3; }
+  .cols { display: grid; gap: 14px; padding: 0 14px 4px 10px; }
+  .nums { grid-column: 3; grid-row: 1 / span 3; font-size: 14px; }
+  .cols > div, .nums { display: grid; grid-template-columns: 88px 104px 104px 1fr; gap: 0; text-align: right; }
+  .nums span:empty, .nums .zero { display: block; }
+  .nums .word { display: none; }
+  .cols button { border: 0; background: none; padding: 4px 0; font-size: 13px; color: var(--muted); text-align: inherit; }
+  .cols button[aria-pressed=true] { color: var(--ink); font-weight: 600; }
+  .cols > button { grid-column: 2; text-align: left; justify-self: start; }
+}
+#empty { margin: auto; padding: 40px 20px; text-align: center; max-width: 360px; display: grid; gap: 12px; justify-items: center; }
+#empty h2 { font-size: 18px; }
+
+#details { min-height: 0; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; margin-bottom: 12px; }
+#details .top { display: flex; align-items: start; gap: 8px; padding: 14px 10px 0 16px; }
+#details h2 { flex: 1; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; padding-top: 5px; outline: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+#details .state { padding: 4px 16px 12px; }
+#details .state .doing { white-space: normal; font-size: 14px; }
+.acts { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 12px; }
+.tabs { display: flex; gap: 18px; padding: 0 16px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; flex: none; }
+.tabs button { border: 0; background: none; padding: 8px 0 9px; color: var(--muted); border-bottom: 2px solid transparent; white-space: nowrap; outline-offset: -2px; }
+.tabs button[aria-selected=true] { color: var(--ink); font-weight: 600; border-color: var(--accent); }
+.pane { flex: 1; overflow-y: auto; padding: 14px 16px calc(16px + env(safe-area-inset-bottom)); min-height: 0; }
+.graph { position: relative; }
+.graph svg { width: 100%; height: 120px; overflow: visible; }
+.graph path, .graph line { fill: none; stroke-width: 1.6; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.graph line { stroke: var(--line); stroke-width: 1; }
+#g-down { stroke: var(--accent); }
+#g-area { fill: var(--tint); stroke: none; }
+#g-up { stroke: var(--up); }
+.scale { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 0 14px; margin-bottom: 8px; font-size: 14px; white-space: nowrap; }
+.legend #g-top { margin-left: auto; color: var(--muted); font-size: 13px; }
+.legend [class]::before { content: ""; display: inline-block; width: 12px; height: 3px; border-radius: 2px; background: var(--accent); margin-right: 7px; vertical-align: middle; }
+.legend .up::before { background: var(--up); }
+.switches { display: grid; gap: 2px; margin: 14px 0; padding: 8px 0; border-block: 1px solid var(--line); }
+.switches label { display: flex; align-items: center; gap: 10px; min-height: 34px; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 18px; }
+dt { color: var(--muted); }
+dd { overflow-wrap: anywhere; }
+.plain { list-style: none; padding: 0; }
+.plain li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.plain li:last-child { border: 0; }
+.plain .big { overflow-wrap: anywhere; }
+.plain small { font-size: 13px; color: var(--muted); grid-column: 1; overflow-wrap: anywhere; }
+.plain .side { grid-column: 2; grid-row: 1 / span 2; text-align: right; white-space: nowrap; font-size: 13px; }
+.plain .off .big { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--line); }
+#files select { width: 104px; }
+.all { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 8px; }
+.all select { width: 130px; }
+.more { margin-top: 12px; width: 100%; }
+
+dialog { margin: auto; width: min(480px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); border: 1px solid var(--line); border-radius: 16px; padding: 0; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
+dialog::backdrop { background: #0008; }
+dialog form { display: grid; gap: 14px; padding: 20px; }
+dialog h2 { font-size: 18px; overflow-wrap: anywhere; }
+.field { display: grid; gap: 5px; }
+.field > span { font-weight: 550; }
+.two { display: grid; grid-template-columns: 1fr 104px; gap: 8px; }
+.pick { display: flex; gap: 10px; align-items: start; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; }
+.pick:has(:checked) { border-color: var(--accent); background: var(--tint); }
+.pick small { display: block; color: var(--muted); }
+.drop { border: 1.5px dashed var(--line); border-radius: 10px; padding: 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); }
+.dragging .drop { border-color: var(--accent); background: var(--tint); }
+#chosen li { padding: 3px 0; border: 0; }
+.ends { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.bad { color: var(--accent-text); font-weight: 500; white-space: pre-line; overflow-wrap: anywhere; }
+
+#ask { margin: auto; width: min(400px, calc(100vw - 32px)); display: grid; gap: 16px; }
+#ask svg { width: 200px; height: auto; margin-left: -6px; }
+
+#toasts { position: fixed; inset: auto 0 calc(20px + env(safe-area-inset-bottom)); display: grid; gap: 8px; justify-items: center; pointer-events: none; padding: 0 16px; z-index: 20; }
+#toasts button { pointer-events: auto; border: 0; border-radius: 10px; padding: 10px 16px; background: var(--ink); color: var(--bg); box-shadow: var(--shadow); text-align: left; max-width: 560px; overflow-wrap: anywhere; }
+
+@media (max-width: 899px) {
+  main.split { grid-template-columns: minmax(0, 1fr); }
+  #details { position: fixed; inset: 0; z-index: 10; border: 0; border-radius: 0; margin: 0; padding-top: env(safe-area-inset-top); }
+  #details .top { flex-direction: row-reverse; padding: 10px 16px 0 8px; }
+}
+@media (max-width: 640px) {
+  header { padding-inline: 12px; gap: 4px; }
+  .logo { width: 28px; }
+  .tools { flex-wrap: wrap; padding-inline: 12px; }
+  #kinds { flex: 1 0 100%; order: 3; }
+  #find { flex: 1; }
+  #sort { width: 136px; }
+  main { padding: 0; }
+  #list { border-width: 1px 0; border-radius: 0; }
+  #left footer { padding-inline: 14px; }
+  #add-open span { display: none; }
+  #add-open { width: 40px; padding: 0; }
+}
+@media (hover: none) {
+  .drop { border: 0; padding: 0; }
+  .drop span { display: none; }
+}
+@media (pointer: coarse) {
+  .btn, select, input:not([type=checkbox], [type=radio]), #kinds button { min-height: 42px; }
+  .btn.icon { width: 42px; }
+  .row { grid-template-columns: 42px minmax(0, 1fr); }
+  .tabs button { padding-block: 12px; }
+  .switches label { min-height: 42px; }
+  /* Smaller text makes iPhones zoom in on a field. */
+  input, select, textarea { font-size: 16px !important; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .bar i { transition: transform .4s; }
+  dialog[open], #toasts button { animation: rise .16s ease-out; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+}
+</style>
+</head>
+<body>
+<svg class="sr" aria-hidden="true">
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8.500 5.500v13M15.500 5.500v13" stroke-width="2.600"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.200v13.600L18.800 12Z" fill="currentColor"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 11.500A8 8 0 1 1 17.500 6.200M20 4v4.500h-4.500"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.500 6.500a1.500 1.500 0 0 1 1.500-1.500h4l2 2.500h8a1.500 1.500 0 0 1 1.500 1.500v8.500a1.500 1.500 0 0 1-1.500 1.500H5a1.500 1.500 0 0 1-1.500-1.500Z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.500 7h15M9.500 7V4.500h5V7M6.500 7l.8 12.500h9.400L17.500 7M10.200 10.500v5.500M13.800 10.500v5.500"/></symbol>
+  <symbol id="logo" viewBox="0 0 1201 250"><defs><linearGradient id="blood" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff4d61"/><stop offset="1" stop-color="#b80f2e"/></linearGradient><mask id="arrow"><rect width="1201" height="250" fill="#fff"/><path d="M125 98v78M91 146l34 34 34-34" fill="none" stroke="#000" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/></mask></defs><path mask="url(#arrow)" fill="url(#blood)" d="M116 18a10.500 10.500 0 0 1 18 0C160 60 207 105 207 151a82 82 0 0 1-164 0C43 105 90 60 116 18Z"/><g fill="#dc2440"><path d="M302.5 177.5Q293.8 177.5 288 173.2Q282.1 168.8 279.9 161V176H261.6V66.5H280.3V89.6L279.7 108.5Q282.1 100.7 288 96.3Q293.9 92 302.5 92Q314.6 92 322 100.6Q329.4 109.1 329.4 123.7V146Q329.4 160.4 321.9 168.9Q314.5 177.5 302.5 177.5ZM295.4 161.3Q302.6 161.3 306.6 157.4Q310.6 153.5 310.6 145.4V124.1Q310.6 116 306.6 112.1Q302.6 108.2 295.4 108.2Q288.2 108.2 284.3 112.6Q280.3 116.9 280.3 124.8V144.7Q280.3 152.6 284.3 156.9Q288.2 161.3 295.4 161.3Z"/><path d="M393 176Q380.7 176 373.2 168.7Q365.8 161.3 365.8 149.3V83.5H338.7V66.5H384.6V148.8Q384.6 153.5 387.2 156.3Q389.8 159.1 394.3 159.1H418.5V176Z"/><path d="M464.2 177.3Q448.3 177.3 439 168.4Q429.7 159.5 429.7 144.3V125.2Q429.7 109.9 439 101Q448.3 92.2 464.2 92.2Q480.1 92.2 489.4 101Q498.7 109.9 498.7 125.2V144.3Q498.7 159.5 489.4 168.4Q480.1 177.3 464.2 177.3ZM464.2 161Q471.7 161 475.8 156.9Q480 152.8 480 144.9V124.6Q480 116.8 475.8 112.6Q471.7 108.5 464.2 108.5Q456.7 108.5 452.6 112.6Q448.5 116.8 448.5 124.6V144.9Q448.5 152.8 452.6 156.9Q456.7 161 464.2 161Z"/><path d="M548.8 177.3Q532.9 177.3 523.6 168.4Q514.3 159.5 514.3 144.3V125.2Q514.3 109.9 523.6 101Q532.9 92.2 548.8 92.2Q564.7 92.2 574 101Q583.3 109.9 583.3 125.2V144.3Q583.3 159.5 574 168.4Q564.7 177.3 548.8 177.3ZM548.8 161Q556.3 161 560.4 156.9Q564.6 152.8 564.6 144.9V124.6Q564.6 116.8 560.4 112.6Q556.3 108.5 548.8 108.5Q541.3 108.5 537.2 112.6Q533.1 116.8 533.1 124.6V144.9Q533.1 152.8 537.2 156.9Q541.3 161 548.8 161Z"/><path d="M625.9 177.5Q613.9 177.5 606.5 168.9Q599.1 160.4 599.1 146V123.7Q599.1 109.1 606.4 100.6Q613.8 92 625.9 92Q634.5 92 640.4 96.3Q646.3 100.7 648.7 108.5L648.1 89.6V66.5H666.9V176H648.6V161Q646.3 168.8 640.5 173.2Q634.6 177.5 625.9 177.5ZM633 161.3Q640.2 161.3 644.1 156.9Q648.1 152.6 648.1 144.7V124.8Q648.1 116.9 644.1 112.6Q640.2 108.2 633 108.2Q625.8 108.2 621.8 112.1Q617.8 116 617.8 124.1V145.4Q617.8 153.5 621.8 157.4Q625.8 161.3 633 161.3Z"/><path d="M718 177.3Q702.1 177.3 692.8 168.4Q683.5 159.5 683.5 144.3V125.2Q683.5 109.9 692.8 101Q702.1 92.2 718 92.2Q733.9 92.2 743.2 101Q752.5 109.9 752.5 125.2V144.3Q752.5 159.5 743.2 168.4Q733.9 177.3 718 177.3ZM718 161Q725.5 161 729.6 156.9Q733.8 152.8 733.8 144.9V124.6Q733.8 116.8 729.6 112.6Q725.5 108.5 718 108.5Q710.5 108.5 706.4 112.6Q702.3 116.8 702.3 124.6V144.9Q702.3 152.8 706.4 156.9Q710.5 161 718 161Z"/><path d="M772.2 176V93.5H790.5V109.5Q792 101.5 797.9 96.7Q803.8 92 813.3 92Q825.9 92 832.9 100.1Q840 108.2 840 122.8V130.6H821.2V123.7Q821.2 116.2 817.3 112.2Q813.4 108.2 806.2 108.2Q798.7 108.2 794.8 112.7Q790.9 117.2 790.9 125.5V176Z"/><path d="M856.8 176V93.5H875.1V109.5Q876.6 101.5 882.5 96.7Q888.4 92 897.9 92Q910.5 92 917.5 100.1Q924.6 108.2 924.6 122.8V130.6H905.8V123.7Q905.8 116.2 901.9 112.2Q898 108.2 890.8 108.2Q883.3 108.2 879.4 112.7Q875.5 117.2 875.5 125.5V176Z"/><path d="M972 177.5Q961.5 177.5 953.7 173.4Q945.9 169.4 941.6 162Q937.3 154.6 937.3 144.5V125Q937.3 115 941.6 107.5Q945.9 100.1 953.7 96.1Q961.5 92 972 92Q982.3 92 990 96.1Q997.8 100.1 1002 107.4Q1006.3 114.7 1006.3 124.4V139.4H955.3V145.1Q955.3 153.5 959.7 157.8Q964 162.1 972 162.1Q977.8 162.1 981.9 160Q986.1 158 986.8 154.1H1005.4Q1003.5 164.8 994.3 171.1Q985.2 177.5 972 177.5ZM955.3 124.4V127.2L988.3 127.1V124.2Q988.3 115.7 984.1 111.1Q979.9 106.4 972 106.4Q963.7 106.4 959.5 111.1Q955.3 115.8 955.3 124.4Z"/><path d="M1023 176V93.5H1041.3V109Q1042.8 101.2 1048.6 96.6Q1054.5 92 1063.5 92Q1075.6 92 1082.9 100.1Q1090.2 108.2 1090.2 121.8V176H1071.4V124.1Q1071.4 116.5 1067.4 112.3Q1063.5 108.2 1056.7 108.2Q1049.7 108.2 1045.7 112.4Q1041.7 116.6 1041.7 124.4V176Z"/><path d="M1149.3 176Q1137.7 176 1130.9 169.3Q1124.1 162.7 1124.1 151.2V110.5H1101.3V93.5H1124.1V70.2H1143V93.5H1175.8V110.5H1143V150.8Q1143 154.4 1145 156.7Q1147 159.1 1150.6 159.1H1175.1V176Z"/></g></symbol>
+</svg>
+
+<header>
+  <div class="logo"><svg role="img" aria-label="bloodorrent"><use href="#logo"/></svg></div>
+  <button class="btn bare" id="speeds" title="Speed limits">
+    <svg class="i down" aria-hidden="true"><use href="#i-down"/></svg><span class="sr">Download</span><b id="down"></b>
+    <svg class="i up" aria-hidden="true"><use href="#i-up"/></svg><span class="sr">Upload</span><b id="up"></b>
+    <span class="sr">Change the speed limits</span>
+  </button>
+  <button class="btn main" id="add-open" aria-label="Add torrents"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span>Add</span></button>
+</header>
+<div id="notice" role="alert" hidden><span></span><button type="button">Try now</button></div>
+<div class="tools">
+  <div id="kinds" role="group" aria-label="Show"></div>
+  <input id="find" type="search" placeholder="Search" aria-label="Search by name" autocomplete="off" spellcheck="false">
+  <select id="sort" aria-label="Sort by">
+    <option value="order">List order</option><option value="name">Name</option><option value="done">Progress</option>
+    <option value="size">Largest</option><option value="down">Fastest down</option><option value="up">Fastest up</option><option value="peers">Most peers</option>
+  </select>
+</div>
+<main>
+  <section id="left" aria-label="Torrents">
+    <div class="cols"><button data-sort="name">Name</button><div><button data-sort="size">Size</button><button data-sort="down">Down</button><button data-sort="up">Up</button><button data-sort="peers">Peers</button></div></div>
+    <ul id="list"></ul>
+    <div id="empty" hidden><h2></h2><p class="muted"></p><button class="btn main" id="add-first"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Add torrents</button></div>
+    <footer><span id="space"></span><span id="version"></span></footer>
+  </section>
+  <section id="details" aria-label="Details" hidden>
+    <div class="top"><h2 tabindex="-1"></h2><button class="btn bare icon" id="close" aria-label="Close details"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <div class="state"><div class="bar" role="progressbar" aria-label="Progress"><i></i></div><div class="doing"><b></b><span></span></div></div>
+    <div class="acts">
+      <button class="btn" id="pause"><svg class="i" aria-hidden="true"><use href="#i-pause"/></svg><span></span></button>
+      <button class="btn icon" id="earlier" aria-label="Move up the list" title="Move up the list"><svg class="i" aria-hidden="true"><use href="#i-up"/></svg></button>
+      <button class="btn icon" id="later" aria-label="Move down the list" title="Move down the list"><svg class="i" aria-hidden="true"><use href="#i-down"/></svg></button>
+      <button class="btn icon" id="recheck" aria-label="Check the files again" title="Check the files again"><svg class="i" aria-hidden="true"><use href="#i-check"/></svg></button>
+      <button class="btn icon" id="move" aria-label="Move to another folder" title="Move to another folder"><svg class="i" aria-hidden="true"><use href="#i-folder"/></svg></button>
+      <button class="btn icon" id="remove" aria-label="Remove" title="Remove"><svg class="i" aria-hidden="true"><use href="#i-trash"/></svg></button>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Details">
+      <button role="tab" id="t-over" aria-controls="p-over">Overview</button>
+      <button role="tab" id="t-files" aria-controls="p-files">Files</button>
+      <button role="tab" id="t-peers" aria-controls="p-peers">Peers</button>
+      <button role="tab" id="t-sources" aria-controls="p-sources">Sources</button>
+    </div>
+    <div class="pane" id="p-over" role="tabpanel" aria-labelledby="t-over" tabindex="-1">
+      <div class="graph">
+        <div class="legend"><span class="down" id="now-down"></span><span class="up" id="now-up"></span><span id="g-top"></span></div>
+        <svg id="graph" role="img" viewBox="0 0 239 100" preserveAspectRatio="none"><line x1="0" x2="239" y1="0" y2="0"/><line x1="0" x2="239" y1="50" y2="50"/><line x1="0" x2="239" y1="100" y2="100"/><path id="g-area"/><path id="g-up"/><path id="g-down"/></svg>
+        <div class="scale"><span>4 minutes ago</span><span>now</span></div>
+      </div>
+      <div class="switches">
+        <label><input type="checkbox" id="seed">Keep uploading when it's done</label>
+        <label><input type="checkbox" id="in-order">Download from start to end</label>
+      </div>
+      <dl id="facts"></dl>
+      <button class="btn more" id="copy">Copy magnet link</button>
+    </div>
+    <div class="pane" id="p-files" role="tabpanel" aria-labelledby="t-files" tabindex="-1">
+      <div class="all"><span class="muted" id="files-note"></span><select id="files-all" aria-label="Set all files"><option value="">Set all</option><option value="skip">Skip</option><option value="normal">Normal</option><option value="high">High</option></select></div>
+      <ul class="plain" id="files"></ul><button class="btn more" id="files-more"></button>
+    </div>
+    <div class="pane" id="p-peers" role="tabpanel" aria-labelledby="t-peers" tabindex="-1"><p class="muted">No peers connected.</p><ul class="plain" id="peers"></ul></div>
+    <div class="pane" id="p-sources" role="tabpanel" aria-labelledby="t-sources" tabindex="-1"><p class="muted">Nowhere to look for peers.</p><ul class="plain" id="sources"></ul></div>
+  </section>
+</main>
+
+<form id="ask" hidden>
+  <svg role="img" aria-label="bloodorrent" viewBox="0 0 1201 250"><use href="#logo"/></svg>
+  <p id="ask-why"></p>
+  <label class="field"><span>Token</span><input id="ask-token" type="password" autocomplete="current-password" autocapitalize="none" spellcheck="false" required></label>
+  <button class="btn main">Connect</button>
+</form>
+
+<dialog id="add" aria-labelledby="add-title"><form method="dialog">
+  <h2 id="add-title">Add torrents</h2>
+  <label class="field"><span>Magnet links</span><textarea id="links" placeholder="magnet:?xt=urn:btih:… One per line" spellcheck="false" autocapitalize="none"></textarea></label>
+  <div class="field"><div class="drop"><button type="button" class="btn" id="choose">Choose files</button><span>or drop .torrent files here</span></div><input type="file" id="file" accept=".torrent,application/x-bittorrent" multiple hidden aria-label="Torrent files"><ul class="plain" id="chosen"></ul></div>
+  <label class="field"><span>Folder</span><input id="add-dir" spellcheck="false" autocapitalize="none" autocomplete="off"></label>
+  <p class="bad" role="alert" hidden></p>
+  <div class="ends"><button type="button" class="btn" data-close>Cancel</button><button class="btn main">Add</button></div>
+</form></dialog>
+
+<dialog id="removing" aria-labelledby="remove-title"><form method="dialog">
+  <h2 id="remove-title"></h2>
+  <label class="pick"><input type="radio" name="files" value="keep"><span>Keep the files<small>Only takes it off the list.</small></span></label>
+  <label class="pick"><input type="radio" name="files" value="delete"><span>Delete the files too<small id="remove-where"></small></span></label>
+  <p class="bad" role="alert" hidden></p>
+  <div class="ends"><button type="button" class="btn" data-close>Cancel</button><button class="btn main"></button></div>
+</form></dialog>
+
+<dialog id="moving" aria-labelledby="move-title"><form method="dialog">
+  <h2 id="move-title">Move to another folder</h2>
+  <label class="field"><span>Folder</span><input id="move-dir" required spellcheck="false" autocapitalize="none" autocomplete="off"></label>
+  <p class="bad" role="alert" hidden></p>
+  <div class="ends"><button type="button" class="btn" data-close>Cancel</button><button class="btn main">Move files</button></div>
+</form></dialog>
+
+<dialog id="limits" aria-labelledby="limits-title"><form method="dialog">
+  <h2 id="limits-title">Speed limits</h2>
+  <div class="field"><span id="l-down">Download</span><div class="two"><input id="limit-down" inputmode="decimal" placeholder="No limit" aria-labelledby="l-down" autocomplete="off"><select id="unit-down" aria-label="Unit for download"><option value="1024">KiB/s</option><option value="1048576">MiB/s</option></select></div></div>
+  <div class="field"><span id="l-up">Upload</span><div class="two"><input id="limit-up" inputmode="decimal" placeholder="No limit" aria-labelledby="l-up" autocomplete="off"><select id="unit-up" aria-label="Unit for upload"><option value="1024">KiB/s</option><option value="1048576">MiB/s</option></select></div></div>
+  <p class="bad" role="alert" hidden></p>
+  <div class="ends"><button type="button" class="btn" data-close>Cancel</button><button class="btn main">Set limits</button></div>
+</form></dialog>
+
+<div id="toasts" role="status"></div>
+
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const MAX_TORRENT = 10485760, FEW_FILES = 200
+const KINDS = ['Downloading', 'Seeding', 'Done', 'Paused', 'Waiting', 'Checking', 'Failed']
+const phone = matchMedia('(max-width: 899px)')
+
+let token = null, state = null, openId = null, tab = 'over'
+let kind = 'All', sort = 'order', backwards = false
+let allFiles = false, chosen = [], files = null
+let timer = 0, turn = 0, misses = 0, lastMessage = null
+
+// Small helpers. Text only goes in as text.
+function make(tag, attrs, ...inside) {
+  const e = document.createElement(tag)
+  for (const k in attrs) k === 'class' ? e.className = attrs[k] : k.startsWith('on') ? e.addEventListener(k.slice(2), attrs[k]) : e.setAttribute(k, attrs[k])
+  e.append(...inside)
+  return e
+}
+function icon(name) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), u = document.createElementNS('http://www.w3.org/2000/svg', 'use')
+  s.setAttribute('class', 'i'); s.setAttribute('aria-hidden', 'true'); u.setAttribute('href', '#i-' + name)
+  s.append(u)
+  return s
+}
+/// Without the characters that turn text around, which can make an .exe look like a .png.
+const plain = text => text.replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
+const put = (e, text) => { text = plain(text); if (e.textContent !== text) e.textContent = text }
+const attr = (e, name, value) => { value = plain(String(value)); if (e.getAttribute(name) !== value) e.setAttribute(name, value) }
+
+/// Makes the children of `parent` match `items`, reusing those that are there already.
+function sync(parent, items, key, create, fill) {
+  const old = new Map([...parent.children].map(e => [e.dataset.key, e])), focus = document.activeElement
+  let at = parent.firstElementChild
+  items.forEach((item, n) => {
+    const k = String(key(item, n))
+    let e = old.get(k)
+    if (e) old.delete(k)
+    else { e = create(item); e.dataset.key = k }
+    fill(e, item, n)
+    if (e === at) at = at.nextElementSibling
+    else parent.insertBefore(e, at)
+  })
+  for (const e of old.values()) e.remove()
+  if (focus !== document.activeElement && focus.isConnected) focus.focus({ preventScroll: true })
+}
+
+function bytes(n) {
+  if (n < 1024) return n + ' B'
+  let unit = -1
+  do { n /= 1024; unit++ } while (n >= 1024 && unit < 3)
+  return n.toFixed(1) + ' ' + ['KiB', 'MiB', 'GiB', 'TiB'][unit]
+}
+const speed = n => bytes(n) + '/s'
+const part = t => t.size ? (t.size - t.left) / t.size : 0
+/// Rounded down, so that 100 means finished.
+const percent = t => t.left === 0 && t.size ? '100%' : (Math.floor(part(t) * 1000) / 10).toFixed(1) + '%'
+const torrent = id => state && state.torrents.find(t => t.id === id)
+
+// Talking to the engine.
+class Problem extends Error { constructor(status, text, wait) { super(text); this.status = status; this.wait = wait } }
+
+async function api(path, body) {
+  const r = await fetch('api/' + path, {
+    method: body === undefined ? 'GET' : 'POST', body, cache: 'no-store', credentials: 'omit',
+    headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(body === undefined ? 8000 : 120000),
+  })
+  if (!r.ok) throw new Problem(r.status, await r.text(), Number(r.headers.get('Retry-After')))
+  return r
+}
+
+async function poll() {
+  clearTimeout(timer)
+  if (!token) return ask('')
+  const mine = ++turn
+  let wait = document.hidden ? 10000 : 1000
+  try {
+    const got = await (await api('state' + (openId === null ? '' : '?id=' + openId))).json()
+    if (mine !== turn) return
+    misses = 0
+    notice('')
+    show(got)
+  } catch (e) {
+    if (mine !== turn) return
+    if (e.status === 401) return ask('That token is wrong. ')
+    misses++
+    if (e.status === 429) { wait = 1000 * (e.wait || 1); notice(`Too many wrong tokens were sent. Trying again in ${e.wait || 1} s.`) }
+    else if (misses > 1) { notice("Can't reach bloodorrent. It may have stopped, or the network is down."); wait = Math.min(1000 * misses, 5000) }
+  }
+  timer = setTimeout(poll, wait)
+}
+
+/// Sends a command, and shows its effect soon. What was asked before it is out of date.
+async function send(command) {
+  turn++
+  clearTimeout(timer)
+  try { await api('command', JSON.stringify(command)) } finally { timer = setTimeout(poll, 150) }
+}
+/// For buttons without a dialog that could show the trouble.
+const act = command => send(command).catch(e => toast(e instanceof Problem ? e.message : "Can't reach bloodorrent."))
+
+function notice(text) {
+  put($('notice').firstElementChild, text)
+  $('notice').hidden = !text
+  document.querySelector('main').classList.toggle('stale', !!text)
+}
+
+function toast(text) {
+  const e = make('button', { type: 'button', title: 'Dismiss', onclick: () => e.remove() }, text)
+  $('toasts').append(e)
+  while ($('toasts').children.length > 3) $('toasts').firstElementChild.remove()
+  setTimeout(() => e.remove(), 7000)
+}
+
+// The token.
+function remember(value) {
+  token = value
+  try { value ? localStorage.setItem('token', value) : localStorage.removeItem('token') } catch { }
+}
+function takeToken() {
+  if (location.hash.length > 1) {
+    remember(location.hash.slice(1))
+    history.replaceState(null, '', location.pathname + location.search)
+  } else if (!token) {
+    try { token = localStorage.getItem('token') } catch { }
+  }
+}
+function ask(why) {
+  remember(null)
+  state = openId = null
+  for (const d of document.querySelectorAll('dialog[open]')) d.close()
+  notice('')
+  if (!$('ask').hidden && !why) return
+  $('ask-why').textContent = why + 'Paste the token from the link that bloodorrent gave you.'
+  shell(false)
+  $('ask-token').value = ''
+  $('ask-token').focus()
+}
+/// Shows either the list or the question for the token.
+function shell(on) {
+  $('ask').hidden = on
+  for (const e of document.querySelectorAll('header, .tools, main')) e.hidden = !on
+}
+$('ask').addEventListener('submit', e => {
+  e.preventDefault()
+  // The whole link works too.
+  remember($('ask-token').value.trim().replace(/^.*#/, ''))
+  poll()
+})
+
+// The list.
+function show(update) {
+  if (state === null) shell(true)
+  state = update
+  if (lastMessage !== null && update.message_id !== lastMessage && update.message) toast(update.message)
+  lastMessage = update.message_id
+  if (openId !== null && !torrent(openId)) close()
+  draw()
+}
+
+function draw() {
+  if (!state) return
+  const all = state.torrents, counts = { All: all.length }
+  let down = 0, up = 0
+  for (const t of all) { counts[t.kind] = (counts[t.kind] || 0) + 1; down += t.down_rate; up += t.up_rate }
+  put($('down'), speed(down)); put($('up'), speed(up))
+  put($('space'), state.free ? `${bytes(state.free)} free in ${state.dir}` : state.dir)
+  put($('version'), 'bloodorrent ' + state.version)
+  document.title = down ? `↓ ${speed(down)} · bloodorrent` : 'bloodorrent'
+  $('speeds').title = `Speed limits. Down: ${state.down_limit ? speed(state.down_limit) : 'none'}, up: ${state.up_limit ? speed(state.up_limit) : 'none'}`
+
+  sync($('kinds'), ['All', ...KINDS].filter(k => k === 'All' || k === kind || counts[k]), k => k,
+    k => make('button', { type: 'button', onclick: () => { kind = k; draw() } }),
+    (e, k) => { put(e, `${k} ${counts[k] || 0}`); attr(e, 'aria-pressed', k === kind) })
+
+  const words = $('find').value.toLowerCase().split(/\s+/).filter(Boolean)
+  const list = all.filter(t => (kind === 'All' || t.kind === kind) && words.every(w => t.name.toLowerCase().includes(w)))
+  const by = { name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }), done: (a, b) => part(b) - part(a), size: (a, b) => b.size - a.size,
+    down: (a, b) => b.down_rate - a.down_rate, up: (a, b) => b.up_rate - a.up_rate, peers: (a, b) => b.peers - a.peers }[sort]
+  if (by) list.sort(by)
+  if (backwards) list.reverse()
+  for (const b of document.querySelectorAll('.cols button')) attr(b, 'aria-pressed', b.dataset.sort === sort)
+
+  $('list').hidden = !list.length
+  document.querySelector('.cols').hidden = !list.length
+  $('empty').hidden = !!list.length
+  if (!list.length) {
+    put($('empty').querySelector('h2'), all.length ? 'Nothing matches' : 'No torrents yet')
+    put($('empty').querySelector('p'), all.length ? 'Try another word, or show all torrents.' : 'Paste a magnet link, or drop a .torrent file anywhere on this page.')
+    $('add-first').hidden = !!all.length
+  }
+  sync($('list'), list, t => t.id, makeRow, fillRow)
+  drawDetails()
+}
+
+function makeRow(t) {
+  const id = t.id, e = make('li', { class: 'row' })
+  const p = e.parts = {
+    toggle: make('button', { type: 'button', class: 'btn bare icon', onclick: () => { const t = torrent(id); if (t) act({ Pause: { id, on: !idle(t) } }) } }, icon('pause')),
+    name: make('button', { type: 'button', class: 'name', onclick: () => openId === id ? close() : open(id) }),
+    bar: make('div', { class: 'bar', role: 'progressbar', 'aria-label': 'Progress' }, make('i')),
+    doing: make('div', { class: 'doing' }, make('b'), make('span')),
+    size: make('span'), down: make('span', { class: 'down' }), up: make('span', { class: 'up' }), peers: make('span'),
+  }
+  const word = (cls, text) => make('span', { class: cls }, text)
+  p.down.append(word('word', '↓ '), word('', '')); p.up.append(word('word', '↑ '), word('', '')); p.peers.append(word('', ''), word('word', ''))
+  e.append(p.toggle, p.name, p.bar, p.doing, make('div', { class: 'nums' }, p.size, p.down, p.up, p.peers))
+  return e
+}
+
+function fillRow(e, t) {
+  const p = e.parts
+  attr(e, 'data-kind', t.kind)
+  e.classList.toggle('open', t.id === openId)
+  put(p.name, t.name); attr(p.name, 'title', t.name); attr(p.name, 'aria-expanded', t.id === openId)
+  toggle(p.toggle, t); attr(p.toggle, 'aria-label', `${idle(t) ? 'Resume' : 'Pause'} ${t.name}`); attr(p.toggle, 'title', idle(t) ? 'Resume' : 'Pause')
+  progress(p.bar, p.doing, t)
+  put(p.size, t.size ? bytes(t.size) : '')
+  put(p.down.lastChild, t.down_rate ? speed(t.down_rate) : '–'); p.down.classList.toggle('zero', !t.down_rate)
+  put(p.up.lastChild, t.up_rate ? speed(t.up_rate) : '–'); p.up.classList.toggle('zero', !t.up_rate)
+  put(p.peers.firstChild, String(t.peers)); put(p.peers.lastChild, t.peers === 1 ? ' peer' : ' peers')
+}
+// What isn't running can only be started, which also tries again what failed.
+const idle = t => t.paused || t.kind === 'Done' || t.kind === 'Failed'
+const toggle = (e, t) => attr(e.querySelector('use'), 'href', idle(t) ? '#i-play' : '#i-pause')
+function progress(bar, doing, t) {
+  bar.firstElementChild.style.transform = `scaleX(${part(t)})`
+  attr(bar, 'aria-valuenow', Math.floor(part(t) * 100))
+  put(doing.firstElementChild, t.doing || t.kind)
+  put(doing.lastElementChild, t.size && t.left ? ` · ${percent(t)}` : '')
+}
+
+$('find').addEventListener('input', draw)
+$('sort').addEventListener('change', e => { sort = e.target.value; backwards = false; draw() })
+for (const b of document.querySelectorAll('.cols button')) b.addEventListener('click', () => {
+  backwards = sort === b.dataset.sort && !backwards
+  sort = $('sort').value = b.dataset.sort
+  draw()
+})
+$('list').addEventListener('keydown', e => {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key], row = e.target.closest('.row')
+  if (!step || !row) return
+  e.preventDefault()
+  const next = step > 0 ? row.nextElementSibling : row.previousElementSibling
+  if (next) next.parts.name.focus()
+})
+
+// Details of one torrent. Opening them is a step in the browser's history, so that a phone's back button closes them.
+function open(id) {
+  if (openId === null) history.pushState({ details: true }, '')
+  openId = id
+  allFiles = false; files = null
+  if (state) state.details = null
+  draw()
+  for (const p of document.querySelectorAll('.pane')) p.scrollTop = 0
+  $('details').querySelector('h2').focus({ preventScroll: true })
+  poll()
+}
+function close() {
+  const row = [...$('list').children].find(e => e.dataset.key === String(openId))
+  openId = null
+  if (history.state?.details) history.back()
+  draw()
+  if (row) row.parts.name.focus()
+}
+addEventListener('popstate', () => { if (openId !== null && !history.state?.details) close() })
+$('close').addEventListener('click', close)
+
+function drawDetails() {
+  const t = torrent(openId), box = $('details')
+  box.hidden = !t
+  document.querySelector('main').classList.toggle('split', !!t)
+  for (const e of document.querySelectorAll('header, .tools, #left')) e.inert = !!t && phone.matches
+  if (!t) return
+  attr(box, 'data-kind', t.kind)
+  put(box.querySelector('h2'), t.name)
+  progress(box.querySelector('.bar'), box.querySelector('.doing'), t)
+  toggle($('pause'), t); put($('pause').lastElementChild, idle(t) ? 'Resume' : 'Pause')
+  const at = state.torrents.indexOf(t)
+  $('earlier').disabled = at === 0
+  $('later').disabled = at === state.torrents.length - 1
+  $('seed').checked = t.seed
+  $('in-order').checked = t.in_order
+  const d = state.details && state.details.id === openId ? state.details : null
+  put($('t-files'), t.files ? `Files ${t.files}` : 'Files')
+  put($('t-peers'), `Peers ${t.peers}`)
+  for (const b of document.querySelectorAll('[role=tab]')) {
+    const on = b.id === 't-' + tab
+    attr(b, 'aria-selected', on); b.tabIndex = on ? 0 : -1
+    $('p-' + b.id.slice(2)).hidden = !on
+  }
+  if (tab === 'over') drawOverview(t, d)
+  if (tab === 'files' && d) drawFiles(d)
+  if (tab === 'peers' && d) drawPeers(d)
+  if (tab === 'sources' && d) drawSources(d)
+}
+
+function drawOverview(t, d) {
+  const down = d ? d.down_history : [], up = d ? d.up_history : []
+  const top = Math.max(1024, ...down, ...up)
+  const line = h => h.map((v, i) => `${i ? 'L' : 'M'}${239 - h.length + 1 + i} ${(100 - v / top * 100).toFixed(1)}`).join('')
+  attr($('g-down'), 'd', line(down)); attr($('g-up'), 'd', line(up))
+  attr($('g-area'), 'd', down.length ? `${line(down)}L239 100L${240 - down.length} 100Z` : '')
+  put($('now-down'), 'Down ' + speed(t.down_rate)); put($('now-up'), 'Up ' + speed(t.up_rate))
+  put($('g-top'), `up to ${speed(top)}`)
+  attr($('graph'), 'aria-label', `Speeds in the last 4 minutes, ${speed(top)} at most`)
+  const got = t.size - t.left
+  sync($('facts'), [
+    ['Downloaded', t.size ? `${bytes(got)} of ${bytes(t.size)}` : 'The size isn\'t known yet'],
+    ['Uploaded', bytes(t.uploaded) + (got ? `, ratio ${(t.uploaded / got).toFixed(2)}` : '')],
+    ['Folder', t.dir], ['Info hash', t.hash],
+  ].flatMap(([k, v]) => [{ tag: 'dt', text: k }, { tag: 'dd', text: v }]), (x, n) => n, x => make(x.tag), (e, x) => put(e, x.text))
+  $('copy').disabled = !d
+}
+
+/// How a file is wanted. A choice made here counts until the engine has had time to take it in.
+const wish = (f, n) => files ? files[n] : !f.wanted ? 'skip' : f.high ? 'high' : 'normal'
+
+function drawFiles(d) {
+  if (files && (performance.now() > files.until || files.length !== d.files.length)) files = null
+  const some = allFiles ? d.files : d.files.slice(0, FEW_FILES)
+  const count = d.files.filter((f, n) => wish(f, n) !== 'skip').length
+  put($('files-note'), d.files.length ? `${count} of ${d.files.length} chosen` : "The files aren't known yet.")
+  $('files-all').hidden = d.files.length < 2
+  sync($('files'), some, (f, n) => n, () => {
+    const select = make('select', {}, ...['skip', 'normal', 'high'].map(v => make('option', { value: v }, v[0].toUpperCase() + v.slice(1))))
+    const e = make('li', {}, make('span', { class: 'big' }), make('small'), make('span', { class: 'side' }, select))
+    select.addEventListener('change', () => choose(n => n === Number(e.dataset.key), select.value))
+    return e
+  }, (e, f, n) => {
+    const w = wish(f, n), select = e.querySelector('select')
+    e.classList.toggle('off', w === 'skip')
+    put(e.children[0], f.path)
+    put(e.children[1], f.left && f.left < f.size ? `${percent(f)} of ${bytes(f.size)}` : f.left ? bytes(f.size) : `${bytes(f.size)}, done`)
+    attr(select, 'aria-label', 'Priority of ' + f.path)
+    if (select.value !== w && document.activeElement !== select) select.value = w
+  })
+  $('files-more').hidden = some.length === d.files.length
+  put($('files-more'), `Show all ${d.files.length} files`)
+}
+function choose(which, value) {
+  const d = state && state.details
+  if (!d || d.id !== openId) return
+  files = d.files.map((f, n) => which(n) ? value : wish(f, n))
+  files.until = performance.now() + 3000
+  const numbers = v => files.flatMap((w, n) => w === v ? [n + 1] : [])
+  act({ Files: { id: openId, skip: numbers('skip'), high: numbers('high') } })
+  drawFiles(d)
+}
+$('files-all').addEventListener('change', e => {
+  const value = e.target.value
+  e.target.value = ''
+  e.target.blur()
+  choose(() => true, value)
+})
+$('files-more').addEventListener('click', () => { allFiles = true; draw() })
+
+const lines = () => make('li', {}, make('span', { class: 'big' }), make('small'), make('span', { class: 'side' }))
+function drawPeers(d) {
+  $('p-peers').firstElementChild.hidden = !!d.peers.length
+  sync($('peers'), d.peers, p => p.addr, lines, (e, p) => {
+    put(e.children[0], p.client || 'Unknown client')
+    put(e.children[1], `${p.addr} · ${p.over}${p.encrypted ? ', encrypted' : ''} · has ${p.has >= 1000 ? 100 : (p.has / 10).toFixed(1)}%`)
+    put(e.children[2], [p.down_rate && '↓ ' + speed(p.down_rate), p.up_rate && '↑ ' + speed(p.up_rate)].filter(Boolean).join('  ') || 'idle')
+  })
+}
+function drawSources(d) {
+  $('p-sources').firstElementChild.hidden = !!d.sources.length
+  sync($('sources'), d.sources, (s, n) => n, lines, (e, s) => { put(e.children[0], s.name); put(e.children[1], s.state) })
+}
+
+const tabs = [...document.querySelectorAll('[role=tab]')]
+for (const b of tabs) b.addEventListener('click', () => { tab = b.id.slice(2); draw() })
+document.querySelector('.tabs').addEventListener('keydown', e => {
+  const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key]
+  if (!step) return
+  const next = tabs[(tabs.findIndex(b => b.id === 't-' + tab) + step + tabs.length) % tabs.length]
+  next.click(); next.focus()
+})
+
+const on = (id, f) => $(id).addEventListener('click', () => { const t = torrent(openId); if (t) f(t) })
+on('pause', t => act({ Pause: { id: t.id, on: !idle(t) } }))
+on('earlier', t => act({ Order: { id: t.id, up: true } }))
+on('later', t => act({ Order: { id: t.id, up: false } }))
+on('recheck', t => act({ Recheck: { id: t.id } }))
+on('seed', t => act({ Seed: { id: t.id, on: $('seed').checked } }))
+on('in-order', t => act({ InOrder: { id: t.id, on: $('in-order').checked } }))
+on('copy', async () => {
+  const link = state.details?.magnet
+  if (!link) return
+  try { await navigator.clipboard.writeText(link) } catch {
+    // Browsers only allow the above over HTTPS or on this machine.
+    const box = make('textarea', { readonly: '' }, link)
+    $('copy').after(box); box.select(); document.execCommand('copy'); box.remove(); $('copy').focus()
+  }
+  toast('Magnet link copied.')
+})
+
+// Dialogs.
+function dialog(id, submit) {
+  const d = $(id), form = d.querySelector('form'), bad = d.querySelector('.bad'), go = form.querySelector('.main')
+  for (const b of d.querySelectorAll('[data-close]')) b.addEventListener('click', () => d.close())
+  // A click on the backdrop has the dialog itself as its target.
+  d.addEventListener('pointerdown', e => { if (e.target === d) d.close() })
+  form.addEventListener('submit', async e => {
+    e.preventDefault()
+    if (go.disabled) return
+    go.disabled = true
+    bad.hidden = true
+    try { await submit(); d.close() } catch (e) {
+      bad.textContent = e instanceof TypeError || e.name === 'TimeoutError' ? "Can't reach bloodorrent." : e.message
+      bad.hidden = false
+    }
+    go.disabled = false
+  })
+  return () => { bad.hidden = true; if (!d.open) d.showModal() }
+}
+
+let target = null
+const openRemove = dialog('removing', () => send({ Remove: { id: target, files: $('removing').querySelector('input:checked').value === 'delete' } }))
+const removeLabel = () => { $('removing').querySelector('.main').textContent = $('removing').querySelector('input:checked').value === 'delete' ? 'Remove and delete files' : 'Remove' }
+on('remove', t => {
+  target = t.id
+  $('remove-title').textContent = `Remove ${plain(t.name)}?`
+  $('remove-where').textContent = `From ${t.dir}. This can't be undone.`
+  $('removing').querySelector('input').checked = true
+  removeLabel()
+  openRemove()
+})
+$('removing').addEventListener('change', removeLabel)
+
+const openMove = dialog('moving', () => {
+  const dir = $('move-dir').value.trim()
+  if (!dir) throw new Problem(0, 'Name a folder.')
+  return send({ Move: { id: target, dir } })
+})
+on('move', t => { target = t.id; $('move-dir').value = t.dir; openMove(); $('move-dir').select() })
+
+function readLimit(side) {
+  const text = $('limit-' + side).value.trim().replace(',', '.')
+  const n = Number(text)
+  if (!(n >= 0) || n > 1e6) throw new Problem(0, `"${text}" isn't a speed.`)
+  return Math.round(n * Number($('unit-' + side).value))
+}
+const openLimits = dialog('limits', async () => send({ Limits: { down: readLimit('down'), up: readLimit('up') } }))
+$('speeds').addEventListener('click', () => {
+  for (const side of ['down', 'up']) {
+    const n = state[side + '_limit'], unit = n && n < 1048576 ? 1024 : 1048576
+    $('unit-' + side).value = unit
+    $('limit-' + side).value = n ? Number((n / unit).toFixed(2)) : ''
+  }
+  openLimits()
+})
+
+const openAdd = dialog('add', async () => {
+  const dir = $('add-dir').value.trim(), links = $('links').value.split('\n').map(s => s.trim()).filter(Boolean)
+  if (!links.length && !chosen.length) throw new Problem(0, 'Paste a magnet link or choose a file.')
+  const wrong = links.find(s => !/^magnet:\?/i.test(s))
+  if (wrong) throw new Problem(0, `"${wrong.slice(0, 60)}" isn't a magnet link.`)
+  // What has been added is taken out, so that trying again doesn't add it twice.
+  while (links.length) { await send({ Add: { source: links[0], dir } }); links.shift(); $('links').value = links.join('\n') }
+  while (chosen.length) { await api('torrent?dir=' + encodeURIComponent(dir), chosen[0]); chosen.shift(); drawChosen() }
+  poll()
+})
+function startAdd(link) {
+  if (!state) return
+  $('add-dir').placeholder = state.dir
+  if (link) $('links').value = [$('links').value.trim(), link].filter(Boolean).join('\n')
+  drawChosen()
+  openAdd()
+}
+function take(list) {
+  const bad = []
+  for (const f of list) {
+    if (!/\.torrent$/i.test(f.name)) bad.push(`${f.name} isn't a .torrent file.`)
+    else if (f.size > MAX_TORRENT) bad.push(`${f.name} is larger than 10 MiB.`)
+    else chosen.push(f)
+  }
+  startAdd()
+  const e = $('add').querySelector('.bad')
+  e.textContent = bad.join('\n')
+  e.hidden = !bad.length
+}
+function drawChosen() {
+  $('chosen').replaceChildren(...chosen.map((f, n) => make('li', {}, make('span', { class: 'big' }, f.name),
+    make('button', { type: 'button', class: 'btn bare icon', 'aria-label': 'Leave out ' + f.name, onclick: () => { chosen.splice(n, 1); drawChosen() } }, icon('close')))))
+}
+$('add-open').addEventListener('click', () => startAdd())
+$('add-first').addEventListener('click', () => startAdd())
+$('choose').addEventListener('click', () => $('file').click())
+$('file').addEventListener('change', e => { take(e.target.files); e.target.value = '' })
+$('add').addEventListener('close', () => { chosen = []; $('links').value = '' })
+
+const hasFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files')
+addEventListener('dragover', e => { if (hasFiles(e)) { e.preventDefault(); if (state && !$('add').open) startAdd(); document.body.classList.add('dragging') } })
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging') })
+addEventListener('drop', e => {
+  if (!hasFiles(e)) return
+  e.preventDefault()
+  document.body.classList.remove('dragging')
+  if (state) take(e.dataTransfer.files)
+})
+
+const typing = () => document.activeElement.matches('input, textarea, select') || document.querySelector('dialog[open]')
+addEventListener('paste', e => {
+  const text = e.clipboardData?.getData('text').trim() || ''
+  if (!typing() && /^magnet:\?/i.test(text)) { e.preventDefault(); startAdd(text) }
+})
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || !state || document.querySelector('dialog[open]')) return
+  if (e.key === 'Escape' && openId !== null) close()
+  if (typing()) return
+  if (e.key === '/') { e.preventDefault(); $('find').focus() }
+  if (e.key === 'a') { e.preventDefault(); startAdd() }
+})
+
+phone.addEventListener('change', draw)
+document.addEventListener('visibilitychange', () => { if (!document.hidden && token) poll() })
+addEventListener('hashchange', () => { if (location.hash.length > 1) { takeToken(); poll() } })
+$('notice').querySelector('button').addEventListener('click', poll)
+shell(false)
+$('ask').hidden = true
+takeToken()
+poll()
+</script>
+</body>
+</html>
+"##

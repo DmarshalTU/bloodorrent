@@ -1,38 +1,88 @@
-/// The full-screen view: draws `bloodorrent.view.State`, and runs the torrents behind it.
+/// Draws `bloodorrent.view.State`, and passes keys and updates between the terminal, the view and
+/// the engine.
 namespace bloodorrent.screen
 
-/// What the other threads send to the screen.
-pub enum Msg { Report(bloodorrent.swarm.Report) }
-
-/// How new torrents are added and run.
-pub struct Config {
-    folder: str
-    dir: str
-    port: u16
-    max_peers: u64
-    use_dht: bool
-    seed: bool
-    in_order: bool
+/// What the feeder thread sends to the screen, and what the mouse presses on it.
+pub enum Msg {
+    Update(bloodorrent.api.Update)
+    /// The engine is gone, and why. The view says so until the next update.
+    Lost(str)
+    Press(bloodorrent.view.Press)
 }
 
-/// How many torrents run at once; the rest wait for their turn.
-const MAX_RUNNING: u64 = 12
-const BAR_WIDTH: u16 = 24
+pub bundle Access = { std.sys.Env, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
 
-pub bundle Access = {
-    bloodorrent.session.Access, std.sys.Env, std.os.Libc, std.os.ExitCleanup,
-    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+// Running
+
+/// Shows the view until the user ends it, and says why it ended.
+///
+/// A feeder thread sends `Msg.Update` to `inbox` several times a second, or `Msg.Lost`, and then
+/// calls `wake.waker().wake()`. Commands arrive in `outbox`. What's still in there when this
+/// returns has to be done too. `wanted` says whose details updates should have: 0 is nobody's,
+/// else it's the torrent's id plus 1.
+pub fn run(
+    settings: bloodorrent.view.Settings, wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>,
+    outbox: std.sync.Channel<bloodorrent.api.Command>, wanted: std.sync.Atomic<u64>, signals: std.sys.SignalWatcher,
+) -> bloodorrent.view.End needs { Access } {
+    let state = bloodorrent.view.new(settings)
+    let config = tui.RunConfig { title: "bloodorrent", mouse: settings.mouse }
+    let rt = tui.Runtime.new<Msg>(80, 24, .Dark, terminal.caps_from_env(), config)
+    rt.set_ground_follow(false)
+    rt.set_theme(terminal_theme())
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw(mut s, mut v) },
+        { mut s, move msg =>
+            match move msg {
+                .Update(u) => s.on_update(move u, std.perf.now_ns())
+                .Lost(why) => s.on_lost(why)
+                .Press(p) => s.on_press(p, std.perf.now_ns())
+            }
+            // There's a message at least every second. The view ends like it does for the user, so that everything is saved.
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { s.end = .Some(.Quit) }
+            settle(mut s, outbox, wanted)
+        },
+        { mut s, ev, rx =>
+            match ev {
+                .Key { code, mods, kind, .. } => {
+                    // Without a line to type in, only ctrl-c means something, on any keyboard. The library knows those.
+                    if kind == terminal.KEY_RELEASE || (mods & terminal.MOD_CTRL != 0 && !s.typing()) { return .None }
+                    s.on_key(code, mods, std.perf.now_ns())
+                }
+                .Paste { span } => s.on_paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
+                .Mouse { kind, .. } => {
+                    if kind != terminal.MOUSE_SCROLL_UP && kind != terminal.MOUSE_SCROLL_DOWN { return .None }
+                    s.on_wheel(kind == terminal.MOUSE_SCROLL_UP)
+                }
+                _ => return .None
+            }
+            settle(mut s, outbox, wanted)
+        },
+    )
+    wanted.store(0, .Relaxed)
+    state.end ?? (if status == 0 { bloodorrent.view.End.Quit } else { bloodorrent.view.End.TerminalLost })
 }
 
-// Drawing. The colours are the terminal's own 16, so the view follows its theme.
+/// Sends what the last key or update led to.
+priv fn settle(mut s: bloodorrent.view.State, outbox: std.sync.Channel<bloodorrent.api.Command>, wanted: std.sync.Atomic<u64>) -> tui.Action {
+    for c in move std.mem.take(mut s.todo) {
+        if outbox.try_send(move c).is_err() { s.message = "the engine is too busy for that right now" }
+    }
+    wanted.store(s.wanted(), .Relaxed)
+    if s.end is .Some(_) { .Quit } else { .Redraw }
+}
+
+// Looks. The colours are the terminal's own 16, so the view follows its theme.
 
 priv fn accent() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(4) }
 priv fn good() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(2) }
 priv fn bad() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(1) }
+priv fn busy() -> ui.tokens.PackedColor { ui.tokens.PackedColor.ansi(3) }
+priv fn usual() -> ui.tokens.PackedColor { ui.tokens.PackedColor.default() }
 
 /// Text and backgrounds that the terminal's theme decides.
 priv fn terminal_theme() -> tui.Theme {
-    let (plain, ground) = (tui.InkPen {}, ui.tokens.PackedColor.default())
+    let (plain, ground) = (tui.InkPen {}, usual())
     tui.Theme {
         sunken: ground, base: ground, raised: ground, overlay: ground, selected: ground,
         text: plain, title: plain, quiet: plain, faint: plain,
@@ -40,279 +90,788 @@ priv fn terminal_theme() -> tui.Theme {
     }
 }
 
-pub fn draw(mut s: bloodorrent.view.State, mut v: tui.View<Msg>) {
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        let (down, up) = s.rates()
-        v.row(tui.Box { width: .Fill, padding: tui.Insets { left: 1, right: 1 } }) { mut v =>
-            v.text("Torrents", tui.TextOptions { bold: true, foreground: accent(), width: .Fill })
-            v.text("\u{2193} ${bloodorrent.status.bytes(down)}/s${limit(s.down)}   \u{2191} ${bloodorrent.status.bytes(up)}/s${limit(s.up)}")
-        }
-        v.text("")
-        if s.rows.is_empty() {
-            v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets { left: 1 } }) { mut v =>
-                v.text("No torrents yet. Press a, or paste a magnet link or the path of a .torrent file.", tui.TextOptions { wrap: true, width: .Fill })
-            }
-        } else {
-            v.scroll("list", tui.Scroll { width: .Fill, height: .Fill, offset_y: s.scroll().to_u32(), scrollbar: false }) { mut v =>
-                for i in 0..s.rows.len() { v.indexed(i) { mut v => draw_row(s.rows[i], i == s.cursor, mut v) } }
-            }
-        }
-        v.text("")
-        v.row(tui.Box { width: .Fill, padding: tui.Insets { left: 1 } }) { mut v =>
-            if s.message.is_empty() {
-                v.text("a add  space pause  enter files  s seed  o in order  l limits  d remove  q quit", tui.TextOptions { dim: true, width: .Fill })
-            } else {
-                v.text_untrusted(s.message, tui.TextOptions { width: .Fill, foreground: accent() })
-            }
-        }
-        draw_modal(mut s, mut v)
-    }
+/// Below this height the blank lines go.
+const ROOMY_ROWS: u64 = 20
+const SIDE: tui.Insets = tui.Insets { left: 1, right: 1 }
+const FILL: tui.TextOptions = tui.TextOptions { width: .Fill }
+const DIM: tui.TextOptions = tui.TextOptions { dim: true }
+
+/// One line of text from a stranger. It can't break the line or reach the terminal's controls.
+priv fn stranger(mut v: tui.View<Msg>, text: str, o: tui.TextOptions) {
+    if text.contains("\n") { v.text_untrusted(text.replace("\n", " "), o) } else { v.text_untrusted(text, o) }
 }
 
+priv fn rate(n: u64) -> str { "${bloodorrent.status.bytes(n)}/s" }
 priv fn limit(rate: u64) -> str { if rate == 0 { "" } else { " of ${bloodorrent.limiter.text(rate)}" } }
+/// The mark at the left of the line with the cursor.
+priv fn mark(on: bool) -> str { if on { "\u{258d}" } else { " " } }
 
-priv fn draw_row(r: bloodorrent.view.Row, selected: bool, mut v: tui.View<Msg>) {
-    v.row(tui.Box { width: .Fill, height: .Fixed(bloodorrent.view.ROW_HEIGHT.to_u16()) }) { mut v =>
-        v.col(tui.Box { width: .Fixed(2) }) { mut v =>
-            for _ in 0..2 { v.text(if selected { "\u{258d}" } else { " " }, tui.TextOptions { foreground: accent() }) }
+pub fn draw(mut s: bloodorrent.view.State, mut v: tui.View<Msg>) {
+    let (cols, rows) = (v.width().to_u64(), v.height().to_u64())
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        if s.dialog is .Help {
+            draw_help(mut s, cols, rows, mut v)
+        } else if s.subject() is .Some(i) {
+            if s.open is .Some(_) { draw_details(mut s, i, cols, rows, mut v) } else { draw_list(mut s, cols, rows, mut v) }
+        } else {
+            draw_list(mut s, cols, rows, mut v)
         }
-        v.col(tui.Box { width: .Fill, padding: tui.Insets { right: 1 } }) { mut v =>
-            v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
-                v.text_untrusted(r.entry.name, tui.TextOptions { width: .Fill, bold: selected })
-                let colour = if !r.trouble.is_empty() { bad() } else if r.permille() == 1000 { good() } else { ui.tokens.PackedColor.default() }
-                v.text_untrusted(r.doing(), tui.TextOptions { foreground: colour })
-            }
-            v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
-                v.progress(tui.ProgressOptions {
-                    width: .Fixed(BAR_WIDTH), permille: r.permille().to_u16(),
-                    foreground: if r.permille() == 1000 { good() } else { accent() }, track_color: ui.tokens.PackedColor.ansi(8),
-                })
-                v.text(r.details(), tui.TextOptions { dim: true, width: .Fill })
-            }
-        }
+        draw_dialog(mut s, cols, mut v)
     }
 }
 
-priv fn draw_modal(mut s: bloodorrent.view.State, mut v: tui.View<Msg>) {
-    let frame = tui.Overlay { width: .Percent(80), max_width: 90, border: .Rounded, border_color: accent(), padding: tui.Insets { left: 1, right: 1 } }
-    match s.modal {
-        .None => {}
-        .Add => tui.kit.modal(mut v, "add", "Add a torrent", frame) { mut v =>
-            tui.text_input(mut v, "text", mut s.input, "magnet link or path of a .torrent file")
-            v.text("enter adds it  esc cancels", tui.TextOptions { dim: true })
-        }
-        .Limits => tui.kit.modal(mut v, "limits", "Speed limits: download, then upload", frame) { mut v =>
-            tui.text_input(mut v, "text", mut s.input, "2M 500K")
-            v.text("0 is no limit  enter sets them  esc cancels", tui.TextOptions { dim: true })
-        }
-        .Remove { id } => {
-            let name = if s.find(id) is .Some(i) { s.rows[i].entry.name.clone() } else { "" }
-            tui.kit.modal(mut v, "remove", "Remove this torrent from the list?", frame) { mut v =>
-                v.text_untrusted(name, tui.TextOptions { width: .Fill })
-                v.text("The downloaded files stay.", tui.TextOptions { width: .Fill })
-                v.text("enter removes it  esc cancels", tui.TextOptions { dim: true })
+/// A key, what it does, and its code, which a click on it sends.
+struct Hint { key: str, does: str, code: u32 }
+
+priv fn hint(key: str, does: str, code: u32) -> Hint { Hint { key: key.clone(), does: does.clone(), code } }
+
+/// As many hints as fit, and always the last two.
+priv fn draw_hints(all: Vec<Hint>, cols: u64, mut v: tui.View<Msg>) {
+    let kept = all.len().saturating_sub(2)
+    let left = cols.saturating_sub(2)
+    for i in kept..all.len() { left = left.saturating_sub(width(all[i])) }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE, gap: 2 }) { mut v =>
+        for i in 0..all.len() {
+            if i < kept {
+                if width(all[i]) > left { left = 0; continue }
+                left -= width(all[i])
             }
-        }
-        .Files { id, cursor, chosen } => {
-            let .Some(i) = s.find(id) else { return }
-            // As many as fit, with the cursor among them.
-            let room = std.num.clamp(if s.height > 10 { s.height - 10 } else { 0 }, 1, chosen.len())
-            let first = if cursor >= room { cursor + 1 - room } else { 0 }
-            tui.kit.modal(mut v, "files", "Files to download", frame) { mut v =>
-                for k in first..first + room {
-                    let f = s.rows[i].files.view_of()[k..k + 1]
-                    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
-                        v.text(if k == cursor { "\u{258d}" } else { " " }, tui.TextOptions { foreground: accent() })
-                        v.text(if chosen[k] { "[x]" } else { "[ ]" })
-                        v.text_untrusted(f[0].path, tui.TextOptions { width: .Fill, cut: .Middle, bold: k == cursor })
-                        v.text(bloodorrent.status.bytes(f[0].len), tui.TextOptions { dim: true })
-                    }
-                }
-                v.text("space chooses  a all or none  enter downloads them  esc cancels", tui.TextOptions { dim: true })
-            }
+            draw_hint(all[i], mut v)
         }
     }
 }
 
-// Running
+/// With the gap to the next one.
+priv fn width(h: Hint) -> u64 { h.key.len() + h.does.len() + 3 }
 
-/// Shows the view until the user quits. `sources` are added to the list first.
-pub fn run(c: Config, sources: Vec<str>, down: u64, up: u64) -> u8 needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
-    std.sys.Fs.make_dir_all(c.folder)?
-    // Two views would overwrite each other's list.
-    let lock = std.sys.Fs.open(std.path.join(c.folder, "list.lock"), .ReadWriteCreate)?
-    defer std.sys.Fs.close_quiet(move lock)
-    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
-        std.sys.IoError { kind, .. } if kind is .WouldBlock => fail bloodorrent.metainfo.Invalid { why: "the view is already open in another window" }
-        e => fail e
+priv fn draw_hint(h: Hint, mut v: tui.View<Msg>) {
+    v.row(tui.Box { gap: 1 }) { mut v =>
+        v.text(h.key, tui.TextOptions { foreground: accent(), bold: true })
+        v.text(h.does, DIM)
     }
-    let kept = bloodorrent.saved.read(c.folder)?
-    if down != 0 { kept.down = down }
-    if up != 0 { kept.up = up }
-    let state = bloodorrent.view.new(kept)
-    for i in 0..state.rows.len() {
-        let t = state.rows[i].entry.torrent(c.folder)?
-        if t.info is .Some(info) { state.rows[i].files = bloodorrent.view.items(info) }
-    }
-
-    let reports: std.sync.Channel<bloodorrent.swarm.Report> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move reports)
-    let queue: std.sync.Channel<bloodorrent.session.Task> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move queue)
-    let inbox: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move inbox)
-    let stops: Vec<std.sync.Atomic<u64>> = []
-    for _ in 0..bloodorrent.view.MAX_TORRENTS { stops.push(std.sync.Atomic.new(0)) }
-    let limits = (bloodorrent.limiter.new(state.down), bloodorrent.limiter.new(state.up))
-    let wake = terminal.WakeChannel.open()
-    defer terminal.WakeChannel.close(move wake)
-    let waker = wake.waker()
-
-    let first = state.start_all()
-    for source in sources { first.push(.Add(source.clone())) }
-    let code = scope {
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..MAX_RUNNING { tasks.push_linear(fork { run_queue(queue, reports, stops, limits.0, limits.1) }) }
-        let pump = fork { pass_on(reports, inbox, waker) }
-        perform(mut state, first, c, queue, stops, limits.0, limits.1)
-        let config = tui.RunConfig { title: "bloodorrent", mouse: false }
-        let rt = tui.Runtime.new<Msg>(80, 24, .Dark, terminal.caps_from_env(), config)
-        rt.set_ground_follow(false)
-        rt.set_theme(terminal_theme())
-        let status = tui.run(
-            mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg =>
-                let effects = match msg { .Report(r) => s.on_report(r) }
-                perform(mut s, effects, c, queue, stops, limits.0, limits.1)
-                .Redraw
-            },
-            { mut s, ev, rx =>
-                let effects: Vec<bloodorrent.view.Effect> = match ev {
-                    .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { [] } else { s.on_key(code, mods) }
-                    .Paste { span } => s.on_paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))
-                    .Resize { rows, .. } => { s.height = rows.to_u64(); [] }
-                    _ => return .None
-                }
-                let quit = effects.contains(.Quit)
-                perform(mut s, effects, c, queue, stops, limits.0, limits.1)
-                if quit { .Quit } else { .Redraw }
-            },
-        )
-        // Every session saves its unfinished pieces before it ends.
-        for i in 0..stops.len() { stop_run(stops[i], std.u64.MAX) }
-        queue.close()
-        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
-        reports.close()
-        std.tasks.Task.join_ok(move pump)
-        status
-    }
-    bloodorrent.saved.write(c.folder, state.saved())?
-    if code == 0 { 0 } else { 1 }
+    v.on_click(.Press(.Key(h.code)))
 }
 
-priv fn stop_run(stop: std.sync.Atomic<u64>, run: u64) { stop.store(run, .Relaxed) }
-
-/// Runs torrents one after another until the queue is closed.
-priv fn run_queue(queue: std.sync.Channel<bloodorrent.session.Task>, reports: std.sync.Channel<bloodorrent.swarm.Report>, stops: Vec<std.sync.Atomic<u64>>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter) needs { bloodorrent.session.Access } {
-    loop {
-        let t = queue.recv() ?? return
-        bloodorrent.session.run(t, reports, stops[t.id], down, up)
-    }
-}
-
-priv fn pass_on(reports: std.sync.Channel<bloodorrent.swarm.Report>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
-    loop {
-        let r = reports.recv() ?? return
-        let _ = inbox.try_send(.Report(r))
-        let _ = waker.wake()
-    }
-}
-
-priv fn perform(mut s: bloodorrent.view.State, move effects: Vec<bloodorrent.view.Effect>, c: Config, queue: std.sync.Channel<bloodorrent.session.Task>, stops: Vec<std.sync.Atomic<u64>>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter) needs { std.sys.Fs } {
-    let todo = effects
-    let next: u64 = 0
-    while next < todo.len() {
-        match todo[next].clone() {
-            .Start(id) => {
-                if s.find(id) is .Some(i) {
-                    try { let _ = queue.try_send(task_for(s.rows[i], c)?) } catch {
-                        bloodorrent.metainfo.Invalid { why } => { s.rows[i].live = false; s.rows[i].trouble = why.clone() }
-                    }
-                }
-            }
-            .Stop(id) => if s.find(id) is .Some(i) { stop_run(stops[id], s.rows[i].run) }
-            .Add(source) => {
-                try {
-                    let t = bloodorrent.saved.load(c.folder, source)?
-                    let files = if t.info is .Some(info) { bloodorrent.storage.keep_info("${bloodorrent.saved.prefix(c.folder, t.info_hash)}.info", info)?; bloodorrent.view.items(info) } else { [] }
-                    todo.append_move(s.add(entry_for(t, c), files))
-                } catch {
-                    bloodorrent.metainfo.Invalid { why } => s.message = "$source: $why"
-                    std.sys.IoError { kind, .. } => s.message = "$source: ${kind.message()}"
-                }
-            }
-            .Forget(hash) => bloodorrent.saved.forget(c.folder, hash)
-            .SetLimits => { down.set(s.down); up.set(s.up) }
-            .Save => {
-                try { bloodorrent.saved.write(c.folder, s.saved())? } catch {
-                    std.sys.IoError { kind, .. } => s.message = "can't save the list: ${kind.message()}"
-                }
-            }
-            .Quit => {}
+/// The bottom line: what's being searched for, the latest message, or the keys.
+priv fn draw_footer(mut s: bloodorrent.view.State, hints: Vec<Hint>, cols: u64, roomy: bool, mut v: tui.View<Msg>) {
+    if roomy { v.text("") }
+    if s.dialog is .Search {
+        s.input.sync_scroll(cols.saturating_sub(34).to_u16(), 1)
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE, gap: 2 }) { mut v =>
+            v.text("search", tui.TextOptions { foreground: accent(), bold: true })
+            tui.text_input(mut v, "search", mut s.input, "part of a name")
+            draw_hint(hint("enter", "keeps", terminal.KEY_ENTER), mut v)
+            draw_hint(hint("esc", "clears", terminal.KEY_ESCAPE), mut v)
         }
-        next += 1
+    } else if s.message.is_empty() {
+        draw_hints(hints, cols, mut v)
+    } else {
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE }) { mut v =>
+            stranger(mut v, s.message, tui.TextOptions { width: .Fill, foreground: accent() })
+        }
     }
 }
 
-priv fn entry_for(t: bloodorrent.metainfo.Torrent, c: Config) -> bloodorrent.saved.Entry {
-    let peers: Vec<str> = []
-    for p in t.peers { peers.push(p.text()) }
-    bloodorrent.saved.Entry {
-        hash: bloodorrent.metainfo.hex(t.info_hash), name: t.name.clone(), dir: c.dir.clone(), trackers: t.trackers.clone(), peers,
-        only: [], seed: c.seed, in_order: c.in_order, paused: false, done: false,
+/// Says that the engine is gone. Returns the lines it took.
+priv fn draw_lost(s: bloodorrent.view.State, mut v: tui.View<Msg>) -> u64 {
+    if s.lost.is_empty() { return 0 }
+    stranger(mut v, " No connection to the engine, so this may be out of date: ${s.lost}", tui.TextOptions { width: .Fill, foreground: bad(), reverse: true, bold: true })
+    1
+}
+
+priv fn colour(kind: bloodorrent.api.Kind) -> ui.tokens.PackedColor {
+    match kind { .Failed => bad(), .Seeding | .Done => good(), .Checking => busy(), _ => usual() }
+}
+
+/// What a torrent is doing, in half of the line at most.
+priv fn draw_doing(t: bloodorrent.api.Torrent, cols: u64, mut v: tui.View<Msg>) {
+    stranger(mut v, ui.tokens.fit(t.doing, cols / 2, .Right), tui.TextOptions { foreground: colour(t.kind), dim: t.kind is .Paused | .Waiting })
+}
+
+priv fn draw_bar(t: bloodorrent.api.Torrent, cells: u64, mut v: tui.View<Msg>) {
+    let done = bloodorrent.view.permille(t.size, t.left)
+    v.progress(tui.ProgressOptions {
+        width: .Fixed(cells.to_u16()), permille: done.to_u16(),
+        foreground: if done == 1000 { good() } else { accent() }, track_color: ui.tokens.PackedColor.ansi(8),
+    })
+}
+
+// The list
+
+priv fn draw_list(mut s: bloodorrent.view.State, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let roomy = rows >= ROOMY_ROWS
+    let (down, up) = s.rates()
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE, gap: 3 }) { mut v =>
+        v.text("Torrents", tui.TextOptions { bold: true, foreground: accent(), width: .Fill })
+        v.text("\u{2193} ${rate(down)}${limit(s.last.down_limit)}")
+        v.text("\u{2191} ${rate(up)}${limit(s.last.up_limit)}")
+        if cols >= 90 && s.last.free > 0 { v.text("${bloodorrent.status.bytes(s.last.free)} free", DIM) }
+    }
+    let used: u64 = 2 + draw_lost(s, mut v)
+    let changed = !(s.filter is .All) || !(s.sort is .List) || s.reversed || !s.search.is_empty()
+    if changed || (rows >= 14 && !s.last.torrents.is_empty()) {
+        draw_filters(s, cols, mut v)
+        used += 1
+    }
+    if roomy { v.text(""); used += 2 }
+    let height: u64 = if roomy { 3 } else { 2 }
+    let space = rows.saturating_sub(used)
+    // The last torrent does without its blank line.
+    s.list.fit(s.rows.len(), (space + height - 2) / height)
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if s.rows.is_empty() {
+            v.row(tui.Box { width: .Fill, padding: SIDE }) { mut v => v.text(nothing(s), tui.TextOptions { wrap: true, width: .Fill }) }
+        }
+        for i in s.list.top..std.num.min(s.list.top + s.list.room, s.rows.len()) {
+            draw_row(s.last.torrents[s.rows[i]], i == s.list.at, cols, height, mut v)
+        }
+    }
+    let quit = if s.settings.background { "close view" } else { "quit" }
+    draw_footer(mut s, [
+        hint("a", "add", 'a'), hint("enter", "details", terminal.KEY_ENTER), hint("space", "pause", ' '), hint("d", "remove", 'd'),
+        hint("/", "search", '/'), hint("v", "show", 'v'), hint("t", "sort", 't'), hint("f", "files", 'f'), hint("l", "limits", 'l'),
+        hint("s", "seed", 's'), hint("o", "in order", 'o'), hint("m", "move", 'm'), hint("?", "keys", '?'), hint("q", quit, 'q'),
+    ], cols, roomy, mut v)
+}
+
+/// Why the list is empty.
+priv fn nothing(s: bloodorrent.view.State) -> str {
+    if s.waiting { return "Waiting for the engine." }
+    if s.last.torrents.is_empty() { return "No torrents yet. Press a, or paste a magnet link or the path of a .torrent file." }
+    if s.search.is_empty() { "No torrent is ${s.filter.name()}. v shows other kinds." } else { "Nothing matches the search. esc clears it." }
+}
+
+/// The kinds of torrents with how many there are, what's searched for, and the order.
+priv fn draw_filters(s: bloodorrent.view.State, cols: u64, mut v: tui.View<Msg>) {
+    let sort = "${s.sort.name()}${if s.reversed { ", reversed" } else { "" }}"
+    let full = sort.len() + 4
+    for i in 0..s.counts.len() { full += bloodorrent.view.FILTERS[i].name().len() + "${s.counts[i]}".len() + 3 }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE, gap: 2 }) { mut v =>
+        for i in 0..s.counts.len() {
+            let f = bloodorrent.view.FILTERS[i]
+            let on = f == s.filter
+            // All of them where they fit, else the one that's shown.
+            if !on && full > cols { continue }
+            v.text("${f.name()} ${s.counts[i]}", tui.TextOptions { bold: on, dim: !on, underline: on, foreground: if on { accent() } else { usual() } })
+            v.on_click(.Press(if full > cols { .Key('v') } else { .Filter(f) }))
+        }
+        if s.search.is_empty() || s.dialog is .Search { v.spacer(.Fill, .Fixed(1)) } else {
+            v.text_untrusted("/${std.text.join(s.search, " ")}", tui.TextOptions { width: .Fill, foreground: accent() })
+            v.on_click(.Press(.Key('/')))
+        }
+        v.text(sort, DIM)
+        v.on_click(.Press(.Key('t')))
     }
 }
 
-priv fn task_for(r: bloodorrent.view.Row, c: Config) -> bloodorrent.session.Task needs { std.sys.Fs } fails { bloodorrent.metainfo.Invalid } {
-    let t = r.entry.torrent(c.folder)?
-    let only: Vec<bloodorrent.metainfo.Range> = []
-    for n in r.entry.only { only.push(bloodorrent.metainfo.Range { first: n, last: n }) }
-    let saved = bloodorrent.saved.prefix(c.folder, t.info_hash)
-    bloodorrent.session.Task {
-        id: r.id, run: r.run, torrent: t, port: c.port, use_dht: c.use_dht, dht_cache: std.path.join(c.folder, "dht"),
-        options: bloodorrent.swarm.Options { dir: r.entry.dir.clone(), saved, seed: r.entry.seed, max_peers: c.max_peers, in_order: r.entry.in_order, only },
-    }
+/// The numbers under a torrent's name, the most important first, and how wide each is as a column.
+priv fn numbers(t: bloodorrent.api.Torrent) -> Vec<(str, u64)> {
+    let (done, idle) = (t.size.saturating_sub(t.left), t.kind is .Done | .Paused | .Waiting | .Checking | .Failed)
+    let out: Vec<(str, u64)> = []
+    out.push((if t.size == 0 { "" } else { "${bloodorrent.status.percent(done, t.size)} of ${bloodorrent.status.bytes(t.size)}" }, 21))
+    out.push((if idle || t.kind is .Seeding { "" } else { "\u{2193} ${rate(t.down_rate)}" }, 15))
+    out.push((if idle { "" } else { "\u{2191} ${rate(t.up_rate)}" }, 15))
+    out.push((if idle { "" } else { bloodorrent.view.peers_text(t.peers) }, 10))
+    out.push((if t.uploaded == 0 || done == 0 { "" } else { "ratio ${ratio(t.uploaded, done)}" }, 11))
+    if t.files_chosen < t.files { out.push(("${t.files_chosen} of ${t.files} files", 0)) }
+    if t.in_order { out.push(("in order", 0)) }
+    if t.seed { out.push(("seeds", 0)) }
+    out
 }
 
-priv fn sample() -> bloodorrent.view.State {
-    let e = bloodorrent.saved.Entry { hash: "a", name: "Big film.mkv", dir: "/d", trackers: [], peers: [], only: [], seed: true, in_order: true, paused: false, done: false }
-    let s = bloodorrent.view.new(bloodorrent.saved.State { torrents: [e], down: 2097152, up: 0 })
-    let _ = s.start_all()
-    s.rows[0].files = [bloodorrent.view.Item { path: "Big film.mkv", len: 2048 }]
-    s.rows[0].status = .Some(bloodorrent.status.Status { total: 2048, left: 1024, down_rate: 512, up_rate: 0, uploaded: 0, peers: 3 })
+priv fn ratio(up: u64, down: u64) -> str {
+    let s = ""
+    s.push_f64(up.to_f64() / down.to_f64(), 2)
     s
 }
 
-test "the list shows each torrent's progress" {
-    let s = sample()
-    let app = tui.TestApp.new<Msg>(100, 14)
-    let _ = app.draw { mut v => draw(mut s, mut v) }
-    for text in ["Big film.mkv", "2s left", "50.0% of 2.0 KiB", "3 peers", "in order", "of 2M", "q quit"] { assert app.contains(text) }
+/// The numbers that fit in `cells`, in columns when there's room for those.
+priv fn details_line(t: bloodorrent.api.Torrent, cells: u64) -> str {
+    let columns = cells >= 72
+    let out = ""
+    let used: u64 = 0
+    for (text, column) in numbers(t) {
+        if text.is_empty() && !columns { continue }
+        // An arrow takes three bytes but one cell.
+        let long = if text.starts_with("\u{2193}") || text.starts_with("\u{2191}") { text.len() - 2 } else { text.len() }
+        let gap: u64 = if used == 0 || (columns && column > 0) { 0 } else { 2 }
+        if used + gap + long > cells { break }
+        out.push_pad_start("", gap, std.text.Char(32))
+        out.push(text)
+        used += gap + long
+        if columns && column > long {
+            out.push_pad_start("", column - long, std.text.Char(32))
+            used += column - long
+        }
+    }
+    out
 }
 
-test "each dialog fits a small terminal" {
-    let s = sample()
-    let app = tui.TestApp.new<Msg>(60, 12)
-    s.height = 12
-    let dialogs: Vec<(u32, str)> = [('a', "Add a torrent"), ('l', "Speed limits"), ('d', "files stay"), ('f', "[x] Big film.mkv")]
-    for (key, text) in dialogs {
-        let _ = s.on_key(key, 0)
-        let _ = app.draw { mut v => draw(mut s, mut v) }
-        assert app.contains(text)
-        let _ = s.on_key(terminal.KEY_ESCAPE, 0)
+priv fn draw_row(t: bloodorrent.api.Torrent, selected: bool, cols: u64, height: u64, mut v: tui.View<Msg>) {
+    let bar = std.num.clamp(cols / 5, 8, 24)
+    v.row(tui.Box { width: .Fill, height: .Fixed(height.to_u16()) }) { mut v =>
+        v.col(tui.Box { width: .Fixed(2) }) { mut v =>
+            for _ in 0..2 { v.text(mark(selected), tui.TextOptions { foreground: accent() }) }
+        }
+        v.col(tui.Box { width: .Fill, padding: tui.Insets { right: 1 } }) { mut v =>
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+                stranger(mut v, t.name, tui.TextOptions { width: .Fill, bold: selected })
+                draw_doing(t, cols, mut v)
+            }
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+                draw_bar(t, bar, mut v)
+                v.text(details_line(t, cols.saturating_sub(bar + 5)), tui.TextOptions { dim: true, width: .Fill })
+            }
+        }
     }
-    let empty = bloodorrent.view.new(bloodorrent.saved.State { torrents: [], down: 0, up: 0 })
-    let _ = app.draw { mut v => draw(mut empty, mut v) }
-    assert app.contains("No torrents yet")
+    v.on_click(.Press(.Row(t.id)))
+}
+
+// The details of one torrent
+
+priv fn draw_details(mut s: bloodorrent.view.State, i: u64, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let roomy = rows >= ROOMY_ROWS
+    let t = s.last.torrents[i].clone()
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE, gap: 2 }) { mut v =>
+        stranger(mut v, t.name, tui.TextOptions { width: .Fill, bold: true, foreground: accent() })
+        draw_doing(t, cols, mut v)
+    }
+    let used: u64 = 3 + draw_lost(s, mut v)
+    draw_tabs(s, t, mut v)
+    if roomy { v.text(""); used += 2 }
+    let room = std.num.max(rows.saturating_sub(used), 1)
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true, padding: SIDE }) { mut v =>
+        match s.tab {
+            .Overview => draw_overview(s, t, cols.saturating_sub(2), room, mut v)
+            .Peers => draw_peers(mut s, cols, room, mut v)
+            .Sources => draw_sources(mut s, room, mut v)
+            .Files => draw_files(mut s, room, mut v)
+        }
+    }
+    let hints: Vec<Hint> = if s.tab is .Files {
+        [hint("space", "skip, normal or high", ' '), hint("a", "all or only this", 'a')]
+    } else {
+        [hint("space", "pause", ' '), hint("d", "remove", 'd'), hint("s", "seed", 's'), hint("o", "in order", 'o'), hint("r", "recheck", 'r'), hint("m", "move", 'm')]
+    }
+    hints.push(hint("tab", "next page", terminal.KEY_TAB))
+    hints.push(hint("?", "keys", '?'))
+    hints.push(hint("esc", "back", terminal.KEY_ESCAPE))
+    draw_footer(mut s, hints, cols, roomy, mut v)
+}
+
+priv fn draw_tabs(s: bloodorrent.view.State, t: bloodorrent.api.Torrent, mut v: tui.View<Msg>) {
+    let sources = if s.details is .Some(d) { " ${d.sources.len()}" } else { "" }
+    let tabs: Vec<(bloodorrent.view.Tab, str)> = [
+        (.Overview, "1 Overview"), (.Peers, "2 Peers ${t.peers}"), (.Sources, "3 Sources$sources"), (.Files, "4 Files ${t.files}"),
+    ]
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE, gap: 3 }) { mut v =>
+        for (tab, name) in tabs {
+            let on = tab == s.tab
+            v.text(name, tui.TextOptions { bold: on, dim: !on, underline: on, foreground: if on { accent() } else { usual() } })
+            v.on_click(.Press(.Tab(tab)))
+        }
+    }
+}
+
+/// The facts take the lines they need, in order of importance, and the graph gets the rest.
+priv fn draw_overview(s: bloodorrent.view.State, t: bloodorrent.api.Torrent, cols: u64, room: u64, mut v: tui.View<Msg>) {
+    let done = t.size.saturating_sub(t.left)
+    let magnet = if s.details is .Some(d) { d.magnet.clone() } else { "" }
+    let inner = std.num.max(cols.saturating_sub(12), 1)
+    let magnet_lines = if room >= 24 { std.num.clamp((magnet.len() + inner - 1) / inner, 1, 3) } else { 1 }
+    let least_graph: u64 = if room >= 8 { 4 } else { 0 }
+    let facts = std.num.min(room - least_graph, 7 + magnet_lines)
+    let graph = room - facts
+    // A blank line above the graph.
+    if graph > 6 { graph -= 1 }
+    v.col(tui.Box { width: .Fill, height: .Fixed(facts.to_u16()), clip: true }) { mut v =>
+        fact("Progress", mut v) { mut v =>
+            if cols >= 70 { draw_bar(t, 24, mut v) }
+            v.text(if t.size == 0 { "the size isn't known yet" } else { "${bloodorrent.status.percent(done, t.size)} of ${bloodorrent.status.bytes(t.size)}, ${bloodorrent.status.bytes(t.left)} left" }, FILL)
+        }
+        fact("Speed", mut v) { mut v => v.text("\u{2193} ${rate(t.down_rate)}   \u{2191} ${rate(t.up_rate)}   ${bloodorrent.view.peers_text(t.peers)}", FILL) }
+        fact("Uploaded", mut v) { mut v =>
+            v.text("${bloodorrent.status.bytes(t.uploaded)}${if done == 0 { "" } else { ", ratio ${ratio(t.uploaded, done)}" }}${if t.seed { ", keeps uploading" } else { "" }}", FILL)
+        }
+        fact("Folder", mut v) { mut v => stranger(mut v, t.dir, tui.TextOptions { width: .Fill, cut: .Middle }) }
+        fact("Files", mut v) { mut v =>
+            v.text("${if t.files_chosen < t.files { "${t.files_chosen} of ${t.files}" } else { "${t.files}" }}${if t.in_order { ", in order" } else { "" }}", FILL)
+        }
+        fact("Free space", mut v) { mut v =>
+            stranger(mut v, if s.last.free == 0 { "not known" } else { "${bloodorrent.status.bytes(s.last.free)} in ${s.last.dir}" }, tui.TextOptions { width: .Fill, cut: .Middle })
+        }
+        fact("Hash", mut v) { mut v => stranger(mut v, t.hash, FILL) }
+        v.row(tui.Box { width: .Fill, height: .Fixed(magnet_lines.to_u16()), gap: 2 }) { mut v =>
+            v.text("Magnet", tui.TextOptions { dim: true, width: .Fixed(10) })
+            stranger(mut v, magnet, tui.TextOptions { width: .Fill, height: .Fixed(magnet_lines.to_u16()), wrap: magnet_lines > 1 })
+        }
+    }
+    if graph == 0 { return }
+    let (down, up): (Vec<u64>, Vec<u64>) = match s.details { .Some(d) => (d.down_history.clone(), d.up_history.clone()), .None => ([], []) }
+    if graph + facts < room { v.text("") }
+    // One above the other when that leaves both enough height.
+    if graph >= 10 {
+        draw_graph("\u{2193} Download", down, accent(), cols, graph / 2, mut v)
+        draw_graph("\u{2191} Upload", up, good(), cols, graph / 2, mut v)
+    } else {
+        let half = cols.saturating_sub(3) / 2
+        v.row(tui.Box { width: .Fill, gap: 3 }) { mut v =>
+            draw_graph("\u{2193} Download", down, accent(), half, graph, mut v)
+            draw_graph("\u{2191} Upload", up, good(), half, graph, mut v)
+        }
+    }
+}
+
+priv fn fact(name: str, mut v: tui.View<Msg>, body: (mut tui.View<Msg>) -> ()) {
+    let g = v.open_row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 })
+    defer v.end(move g)
+    v.text(name, tui.TextOptions { dim: true, width: .Fixed(10) })
+    body(mut v)
+}
+
+const AXIS: u64 = 11
+
+/// A graph of the last seconds, with a title line that says how high and how long it is.
+priv fn draw_graph(name: str, history: Vec<u64>, ink: ui.tokens.PackedColor, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let axis = cols >= 50 && rows >= 4
+    let plot = std.num.max(cols.saturating_sub(if axis { AXIS + 1 } else { 0 }), 1)
+    let shown = std.num.min(plot * 2, bloodorrent.api.HISTORY)
+    let most: u64 = 0
+    for i in history.len().saturating_sub(shown)..history.len() { most = std.num.max(most, history[i]) }
+    let top = scale(most)
+    let lines = braille(history, plot, rows.saturating_sub(1), top)
+    v.col(tui.Box { width: .Fixed(cols.to_u16()) }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 1 }) { mut v =>
+            v.text(name, tui.TextOptions { width: .Fill })
+            v.text(if axis { "last ${bloodorrent.status.duration(shown)}" } else { "up to ${rate(top)}" }, DIM)
+        }
+        for i in 0..lines.len() {
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 1 }) { mut v =>
+                if axis {
+                    // The label in the middle only where the middle is a line's top.
+                    let label = if i == 0 { rate(top) } else if i + 1 == lines.len() { "0" } else if i * 2 == lines.len() && i > 1 { rate(top / 2) } else { "" }
+                    v.text(label, tui.TextOptions { dim: true, width: .Fixed(AXIS.to_u16()), align: .End })
+                }
+                v.text(lines[i], tui.TextOptions { foreground: ink })
+            }
+        }
+    }
+}
+
+/// The next round speed from `most` up, so that the graph's height doesn't change all the time.
+priv fn scale(most: u64) -> u64 {
+    let unit: u64 = 1024
+    while unit < 1024 * 1024 * 1024 * 1024 && most > unit * 500 { unit *= 1024 }
+    for n in [1u64, 2, 5, 10, 20, 50, 100, 200, 500] { if most <= n * unit { return n * unit } }
+    most
+}
+
+/// Lines of braille characters, each two dots wide and four high, filled up to each second's
+/// value. The newest is at the right. A second is one dot, or more where all of them fit twice.
+priv fn braille(history: Vec<u64>, cols: u64, rows: u64, top: u64) -> Vec<str> {
+    let (dots, dots_high) = (cols * 2, rows * 4)
+    let shown = std.num.min(dots, bloodorrent.api.HISTORY)
+    let heights = Vec.with_capacity<u64>(dots)
+    for x in 0..dots {
+        // How many seconds ago, from 1.
+        let ago = shown - x * shown / dots
+        if ago > history.len() { heights.push(0); continue }
+        let part = history[history.len() - ago].to_f64() / top.to_f64() * dots_high.to_f64()
+        heights.push(std.num.clamp(part.to_u64(), 1, dots_high))
+    }
+    let (left, right): ([u32; 5], [u32; 5]) = ([0, 0x40, 0x44, 0x46, 0x47], [0, 0x80, 0xa0, 0xb0, 0xb8])
+    let out: Vec<str> = []
+    for r in 0..rows {
+        let below = (rows - 1 - r) * 4
+        let line = std.text.with_capacity(cols * 3)
+        for c in 0..cols {
+            let a = std.num.min(heights[c * 2].saturating_sub(below), 4)
+            let b = std.num.min(heights[c * 2 + 1].saturating_sub(below), 4)
+            if a + b == 0 { line.push(" ") } else { line.push_scalar(0x2800 + left[a] + right[b]) }
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// What to say instead of a list that's empty.
+priv fn missing(s: bloodorrent.view.State, why: str) -> str { if s.details is .None { "Waiting for the engine." } else { why.clone() } }
+
+priv fn right(cells: u16) -> tui.TextOptions { tui.TextOptions { width: .Fixed(cells), align: .End } }
+priv fn heading(o: tui.TextOptions) -> tui.TextOptions { tui.TextOptions { dim: true, ..o } }
+
+priv fn draw_peers(mut s: bloodorrent.view.State, cols: u64, room: u64, mut v: tui.View<Msg>) {
+    let none = missing(s, "No peers right now.")
+    let .Some(d) = s.details else { v.text(none); return }
+    if d.peers.is_empty() { v.text(none); return }
+    s.peers.fit_free(d.peers.len(), room.saturating_sub(1))
+    // What there's room for: how it's connected goes first, then the upload.
+    let (how, up) = (cols >= 96, cols >= 78)
+    let addr: u16 = if cols >= 110 { 40 } else { 21 }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+        v.text("address", tui.TextOptions { dim: true, width: .Fixed(addr) })
+        v.text("client", heading(FILL))
+        if how { v.text("over", tui.TextOptions { dim: true, width: .Fixed(4) }); v.text("encrypted", DIM) }
+        v.text("has", heading(right(6)))
+        v.text("\u{2193}", heading(right(12)))
+        if up { v.text("\u{2191}", heading(right(12))) }
+    }
+    for i in s.peers.top..std.num.min(s.peers.top + s.peers.room, d.peers.len()) {
+        let quiet = d.peers[i].down_rate == 0 && d.peers[i].up_rate == 0
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+            stranger(mut v, d.peers[i].addr, tui.TextOptions { width: .Fixed(addr), cut: .Middle })
+            stranger(mut v, d.peers[i].client, FILL)
+            if how {
+                stranger(mut v, d.peers[i].over, tui.TextOptions { width: .Fixed(4) })
+                v.text(if d.peers[i].encrypted { "yes" } else { "no" }, tui.TextOptions { width: .Fixed(9) })
+            }
+            v.text("${std.num.min(d.peers[i].has, 1000) / 10}%", right(6))
+            v.text(if quiet { "" } else { rate(d.peers[i].down_rate) }, tui.TextOptions { foreground: accent(), ..right(12) })
+            if up { v.text(if quiet { "" } else { rate(d.peers[i].up_rate) }, tui.TextOptions { foreground: good(), ..right(12) }) }
+        }
+    }
+}
+
+priv fn draw_sources(mut s: bloodorrent.view.State, room: u64, mut v: tui.View<Msg>) {
+    let none = missing(s, "Nothing says where to find peers.")
+    let .Some(d) = s.details else { v.text(none); return }
+    if d.sources.is_empty() { v.text(none); return }
+    s.sources.fit_free(d.sources.len(), room)
+    for i in s.sources.top..std.num.min(s.sources.top + s.sources.room, d.sources.len()) {
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+            stranger(mut v, d.sources[i].name, tui.TextOptions { width: .Fill, cut: .Middle })
+            stranger(mut v, d.sources[i].state, heading(FILL))
+        }
+    }
+}
+
+priv fn draw_files(mut s: bloodorrent.view.State, room: u64, mut v: tui.View<Msg>) {
+    let none = missing(s, "The file list isn't known yet.")
+    let .Some(d) = s.details else { v.text(none); return }
+    if d.files.is_empty() { v.text(none); return }
+    s.files.fit(d.files.len(), room)
+    for i in s.files.top..std.num.min(s.files.top + s.files.room, d.files.len()) {
+        let (size, left, on, high) = (d.files[i].size, d.files[i].left, i == s.files.at, d.files[i].high)
+        let (what, ink) = if !d.files[i].wanted { ("skip", bad()) } else if high { ("high", good()) } else { ("normal", usual()) }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 1 }) { mut v =>
+            v.text(mark(on), tui.TextOptions { foreground: accent() })
+            v.text(what, tui.TextOptions { width: .Fixed(7), foreground: ink })
+            v.on_click(.Press(.Priority(i)))
+            stranger(mut v, d.files[i].path, tui.TextOptions { width: .Fill, cut: .Middle, bold: on, dim: !d.files[i].wanted })
+            v.text(if size == 0 { "100.0%" } else { bloodorrent.status.percent(size.saturating_sub(left), size) }, right(7))
+            v.text(bloodorrent.status.bytes(size), heading(right(11)))
+        }
+        v.on_click(.Press(.File(i)))
+    }
+}
+
+// Dialogs
+
+priv fn draw_dialog(mut s: bloodorrent.view.State, cols: u64, mut v: tui.View<Msg>) {
+    let wide = std.num.clamp(cols.saturating_sub(4), 1, 90)
+    let frame = tui.Overlay { width: .Fixed(wide.to_u16()), border: .Rounded, border_color: accent(), padding: SIDE }
+    // Two cells for the frame and two for the space inside it.
+    if s.typing() { s.input.sync_scroll(wide.saturating_sub(4).to_u16(), 1) }
+    match s.dialog.clone() {
+        .None | .Search | .Help => {}
+        .Add => ask(mut s, "Add a torrent", "magnet link or path of a .torrent file", "goes on", frame, mut v)
+        .AddTo { .. } => ask(mut s, "Download into which folder?", "the usual folder", "adds it", frame, mut v)
+        .Move { .. } => ask(mut s, "Move the files to which folder?", "folder", "moves them", frame, mut v)
+        .Limits => ask(mut s, "Speed limits: download, then upload. 0 is no limit", "2M 500K", "sets them", frame, mut v)
+        .Remove { id, files } => {
+            let name = if s.find(id) is .Some(i) { s.last.torrents[i].name.clone() } else { "" }
+            tui.kit.modal(mut v, "remove", "Remove this torrent from the list?", tui.Overlay { border_color: if files { bad() } else { accent() }, ..frame }) { mut v =>
+                stranger(mut v, name, tui.TextOptions { width: .Fill, bold: true })
+                v.text(if files { "[x] also delete the files" } else { "[ ] also delete the files" }, tui.TextOptions { width: .Fill, foreground: if files { bad() } else { usual() } })
+                v.on_click(.Press(.Key(' ')))
+                v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+                    draw_hint(hint("enter", if files { "deletes the files" } else { "removes it" }, terminal.KEY_ENTER), mut v)
+                    draw_hint(hint("space", if files { "keeps them" } else { "files too" }, ' '), mut v)
+                    draw_hint(hint("esc", "cancels", terminal.KEY_ESCAPE), mut v)
+                }
+            }
+        }
+        .StopEngine => tui.kit.modal(mut v, "stop", "Stop the background engine?", frame) { mut v =>
+            v.text("Downloads and uploads stop until it's started again.", tui.TextOptions { width: .Fill, wrap: true })
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+                draw_hint(hint("enter", "stops it", terminal.KEY_ENTER), mut v)
+                draw_hint(hint("esc", "cancels", terminal.KEY_ESCAPE), mut v)
+            }
+        }
+    }
+}
+
+/// A dialog with a line to type in.
+priv fn ask(mut s: bloodorrent.view.State, title: str, example: str, enter: str, frame: tui.Overlay, mut v: tui.View<Msg>) {
+    tui.kit.modal(mut v, "ask", title, frame) { mut v =>
+        tui.text_input(mut v, "text", mut s.input, example)
+        // The line at the bottom may be hidden behind this.
+        if !s.message.is_empty() { stranger(mut v, s.message, tui.TextOptions { width: .Fill, foreground: bad() }) }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2 }) { mut v =>
+            draw_hint(hint("enter", enter, terminal.KEY_ENTER), mut v)
+            draw_hint(hint("esc", "cancels", terminal.KEY_ESCAPE), mut v)
+        }
+    }
+}
+
+// Help
+
+/// Every key and what it does. Those without a key are titles.
+priv fn list_keys(background: bool) -> Vec<(str, str)> {
+    [
+        ("", "The list"),
+        ("arrows, j k", "move, with g G and page up/down"),
+        ("enter", "details"),
+        ("a", "add a link or .torrent file, or paste or drop it"),
+        ("J K", "move the torrent down or up the list"),
+        ("/", "search by name, esc clears it"),
+        ("v", "show one kind: downloading, seeding, ..."),
+        ("t T", "sort by something else, or in reverse"),
+        ("b", "keep running in the background"),
+        ("q", if background { "close the view, the engine keeps running" } else { "quit" }),
+        ("Q", "stop the background engine"),
+        ("l", "limit the speed"),
+    ]
+}
+
+priv fn torrent_keys() -> Vec<(str, str)> {
+    [
+        ("", "A torrent, in the list or in its details"),
+        ("space, p", "pause or go on, or try again if it failed"),
+        ("s", "keep uploading once it's complete"),
+        ("o", "download from start to end"),
+        ("f", "choose files"),
+        ("r", "check the files on the disk again"),
+        ("m", "move the files to another folder"),
+        ("d", "remove it, and its files if you want"),
+        ("", ""),
+        ("", "Details"),
+        ("1 2 3 4, tab", "overview, peers, sources, files"),
+        ("space", "in files: skip, normal or high priority"),
+        ("a", "in files: all of them, or only this one"),
+        ("esc, q", "back to the list"),
+    ]
+}
+
+priv fn draw_help(mut s: bloodorrent.view.State, cols: u64, rows: u64, mut v: tui.View<Msg>) {
+    let roomy = rows >= ROOMY_ROWS
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: SIDE }) { mut v => v.text("Keys", tui.TextOptions { bold: true, foreground: accent() }) }
+    if roomy { v.text("") }
+    let first = list_keys(s.settings.background)
+    let second = torrent_keys()
+    let beside = cols >= 108
+    if !beside { first.push(("", "")); first.append_move(move second); second = [] }
+    s.help.fit_free(std.num.max(first.len(), second.len()), rows.saturating_sub(if roomy { 4 } else { 2 }))
+    v.row(tui.Box { width: .Fill, height: .Fill, clip: true, padding: SIDE, gap: 2 }) { mut v =>
+        draw_keys(first, s.help, mut v)
+        if beside { draw_keys(second, s.help, mut v) }
+    }
+    if roomy { v.text("") }
+    draw_hints([hint("j k", "scroll", 'j'), hint("esc", "back", terminal.KEY_ESCAPE)], cols, mut v)
+}
+
+priv fn draw_keys(keys: Vec<(str, str)>, p: bloodorrent.view.Place, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill }) { mut v =>
+        for i in p.top..std.num.min(p.top + p.room, keys.len()) {
+            let title = keys[i].0.is_empty()
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 1 }) { mut v =>
+                if !title { v.text(keys[i].0, tui.TextOptions { width: .Fixed(12), foreground: accent(), bold: true }) }
+                v.text(keys[i].1, tui.TextOptions { width: .Fill, bold: title })
+            }
+        }
+    }
+}
+
+// Tests
+
+const SIZES: [(u16, u16); 3] = [(60, 12), (80, 24), (120, 40)]
+
+/// Presses a key, draws, and returns the screen.
+priv fn after(mut s: bloodorrent.view.State, mut app: tui.TestApp<Msg>, code: u32) -> str {
+    s.on_key(code, 0, 0)
+    let _ = app.draw { mut v => draw(mut s, mut v) }
+    app.text()
+}
+
+/// Clicks on the first place where the screen says `text`.
+priv fn click(mut s: bloodorrent.view.State, mut app: tui.TestApp<Msg>, text: str, now: u64) -> bool {
+    let _ = app.draw { mut v => draw(mut s, mut v) }
+    for row in 0..app.rt.rows.to_u64() {
+        let line = app.row(row)
+        let at = line.find(text) ?? continue
+        let col = std.text.str_width(line[..at])
+        let .Some(i) = app.click(col.to_u16(), row.to_u16()) else { return false }
+        if app.rt.msg_at(i) is .Some(m) { if m is .Press(p) { s.on_press(p, now) } }
+        let _ = app.draw { mut v => draw(mut s, mut v) }
+        return true
+    }
+    false
+}
+
+priv fn with_details() -> bloodorrent.view.State {
+    let s = bloodorrent.view.sample()
+    s.on_key(terminal.KEY_ENTER, 0, 0)
+    let u = s.last.clone()
+    u.details = .Some(bloodorrent.view.sample_details(0))
+    s.on_update(u, 0)
+    s
+}
+
+test "the list shows each torrent at every size" {
+    for (cols, rows) in SIZES {
+        let s = bloodorrent.view.sample()
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        let screen = after(mut s, mut app, 'g')
+        for text in ["Torrents", "of 2M", "Big film.mkv", "2s left", "50.0% of 2.0 KiB", "\u{2193} 512 B/s", "Alpha song.flac", "charlie.iso", "paused", "a add", "? keys", "q close view"] {
+            assert screen.contains(text)
+        }
+        assert screen.contains("ratio 0.50") == (cols >= 80) && screen.contains("5.0 GiB free") == (cols >= 90)
+        s.on_lost("connection refused")
+        assert after(mut s, mut app, 'g').contains("No connection to the engine")
+        s.on_update(bloodorrent.view.sample_update([]), 0)
+        assert after(mut s, mut app, 'g').contains("No torrents yet") && !app.contains("No connection")
+    }
+}
+
+test "each dialog and the help fit every size" {
+    for (cols, rows) in SIZES {
+        let s = bloodorrent.view.sample()
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        let dialogs: Vec<(u32, str, str)> = [
+            ('a', "Add a torrent", "esc cancels"), ('l', "Speed limits", "esc cancels"), ('m', "Move the files", "esc cancels"),
+            ('d', "[ ] also delete the files", "esc cancels"), ('Q', "Stop the background", "esc cancels"), ('/', "part of a name", "esc clears"), ('?', "Keys", "esc back"),
+        ]
+        for (key, text, end) in dialogs {
+            let screen = after(mut s, mut app, key)
+            assert screen.contains(text) && screen.contains(end)
+            let _ = after(mut s, mut app, terminal.KEY_ESCAPE)
+        }
+        let _ = after(mut s, mut app, 'd')
+        assert after(mut s, mut app, ' ').contains("[x] also delete") && app.contains("esc cancels")
+        let _ = after(mut s, mut app, terminal.KEY_ESCAPE)
+        let _ = after(mut s, mut app, 'a')
+        s.input.set_text("x.torrent")
+        assert after(mut s, mut app, terminal.KEY_ENTER).contains("which folder") && app.contains("/d")
+        let _ = after(mut s, mut app, terminal.KEY_ESCAPE)
+        let _ = after(mut s, mut app, 'l')
+        s.input.set_text("fast")
+        assert after(mut s, mut app, terminal.KEY_ENTER).contains("such as 2M")
+        let _ = after(mut s, mut app, terminal.KEY_ESCAPE)
+        let _ = after(mut s, mut app, '?')
+        assert after(mut s, mut app, 'G').contains("back to the list")
+    }
+}
+
+test "each page of the details fits every size" {
+    for (cols, rows) in SIZES {
+        let s = with_details()
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        let pages: Vec<(u32, Vec<str>)> = [
+            ('1', ["Big film.mkv", "1.0 KiB left", "ratio 0.50", "Folder", "\u{2193} Download", "\u{2191} Upload", "1.0 KiB/s"]),
+            ('2', ["10.0.0.2:6881", "qBittorrent", "50%", "900 B/s"]),
+            ('3', ["https://tr", "12 peers", "DHT", "searching"]),
+            ('4', ["normal", "a.mkv", "c.txt", "50.0%", "2.0 KiB"]),
+        ]
+        for (key, texts) in pages {
+            let screen = after(mut s, mut app, key)
+            for text in texts { assert screen.contains(text) }
+            assert screen.contains("esc back") && screen.contains("1 Overview") && screen.contains("4 Files 3")
+        }
+        let _ = after(mut s, mut app, '2')
+        assert app.contains("uTP") == (cols >= 96)
+        let _ = after(mut s, mut app, '1')
+        assert app.contains("magnet:?xt=") == (rows >= 20)
+    }
+}
+
+test "the mouse chooses, opens and presses keys" {
+    let s = bloodorrent.view.sample()
+    let app = tui.TestApp.new<Msg>(120, 40)
+    assert click(mut s, mut app, "charlie.iso", 1) && s.chosen == 2 && s.open is .None
+    // Slow clicks aren't a double click.
+    assert click(mut s, mut app, "charlie.iso", 1_000_000_000) && s.open is .None
+    assert click(mut s, mut app, "charlie.iso", 1_100_000_000) && s.open == .Some(2)
+    assert click(mut s, mut app, "2 Peers", 0) && s.tab is .Peers && click(mut s, mut app, "esc back", 0) && s.open is .None
+    assert click(mut s, mut app, "seeding 1", 0) && s.filter is .Seeding && s.rows.len() == 1
+    assert click(mut s, mut app, "all 3", 0) && click(mut s, mut app, "in list order", 0) && s.sort is .Name
+    s.todo.clear()
+    assert click(mut s, mut app, "space pause", 0) && s.todo.len() == 1
+    assert click(mut s, mut app, "d remove", 0) && s.dialog is .Remove { .. }
+    // What's behind a dialog can't be pressed.
+    assert !click(mut s, mut app, "Big film.mkv", 0) && s.dialog is .Remove { .. }
+    assert click(mut s, mut app, "also delete", 0) && app.contains("[x]") && click(mut s, mut app, "esc cancels", 0) && s.dialog is .None
+    s.on_wheel(false)
+    s.on_wheel(false)
+    assert s.list.at == 2
+    s = with_details()
+    s.on_key('4', 0, 0)
+    assert click(mut s, mut app, "b.srt", 0) && s.files.at == 1 && s.todo.is_empty()
+    assert click(mut s, mut app, "normal", 0) && s.files.at == 0 && s.todo == [.Files { id: 0, skip: [], high: [1] }]
+}
+
+test "names from strangers can't break the screen" {
+    let evil = "a\x1b[2J\x1b]0;x\x07\nb\r\u{202e}c\t"
+    let long = std.text.repeat("\u{6f22}", 300)
+    for (cols, rows) in SIZES {
+        let s = with_details()
+        let u = s.last.clone()
+        for name in [evil.clone(), long.clone()] {
+            let d = bloodorrent.view.sample_details(0)
+            u.torrents[0].name = name.clone()
+            u.torrents[0].doing = name.clone()
+            u.torrents[0].dir = name.clone()
+            u.torrents[0].left = std.u64.MAX
+            u.message = name.clone()
+            u.message_id += 1
+            for i in 0..d.files.len() { d.files[i].path = name.clone(); d.files[i].left = std.u64.MAX }
+            for i in 0..d.peers.len() { d.peers[i].client = name.clone(); d.peers[i].addr = name.clone(); d.peers[i].over = name.clone(); d.peers[i].has = std.u64.MAX; d.peers[i].down_rate = std.u64.MAX }
+            for i in 0..d.sources.len() { d.sources[i].name = name.clone(); d.sources[i].state = name.clone() }
+            d.magnet = name.clone()
+            d.down_history = [std.u64.MAX, 1]
+            u.details = .Some(d)
+            let app = tui.TestApp.new<Msg>(cols, rows)
+            let keys: Vec<u32> = ['1', '2', '3', '4', 'd', terminal.KEY_ESCAPE, terminal.KEY_ESCAPE]
+            for key in keys {
+                s.on_key(key, 0, 0)
+                s.on_update(u.clone(), 0)
+                let _ = app.draw { mut v => draw(mut s, mut v) }
+                assert !app.ansi_str().contains("\x1b[2J\x1b]0;x") && !app.contains("\u{202e}")
+                // Everything keeps to its line, so the bottom one is still there.
+                s.message = ""
+                let _ = app.draw { mut v => draw(mut s, mut v) }
+                assert app.row(rows.to_u64() - 1).contains("? keys")
+            }
+        }
+    }
+}
+
+test "only what's on the screen is drawn" {
+    let many: Vec<bloodorrent.api.Torrent> = []
+    for i in 0..1000 { many.push(bloodorrent.view.sample_torrent(i, "torrent $i.")) }
+    let s = bloodorrent.view.sample()
+    s.on_update(bloodorrent.view.sample_update(many), 0)
+    let app = tui.TestApp.new<Msg>(120, 40)
+    assert after(mut s, mut app, 'G').contains("torrent 999.") && !app.contains("torrent 980.")
+    assert app.rt.node_count() < 400
+    // The page stays where it is until the cursor leaves it.
+    let top = s.list.top
+    let _ = after(mut s, mut app, 'k')
+    assert s.list.top == top && after(mut s, mut app, terminal.KEY_PAGE_UP).contains("torrent 986.")
+}
+
+test "tiny terminals don't trap" {
+    for (cols, rows) in [(1u16, 1u16), (10, 3), (30, 6), (300, 5), (20, 90)] {
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        let s = with_details()
+        let keys: Vec<u32> = ['1', '2', '3', '4', '?', terminal.KEY_ESCAPE, 'd', terminal.KEY_ESCAPE, 'a', terminal.KEY_ESCAPE, terminal.KEY_ESCAPE, 'G', '/']
+        for key in keys { let _ = after(mut s, mut app, key) }
+    }
+}
+
+test "the graph fills from the right, up to a round scale" {
+    assert scale(0) == 1024 && scale(3000) == 5120 && scale(600 * 1024) == 1048576 && scale(std.u64.MAX) == std.u64.MAX
+    // Two seconds in three cells: one at the bottom, one at the full height.
+    assert braille([0, 8], 3, 2, 8) == ["  \u{28b8}", "  \u{28f8}"]
+    let wide = braille(Vec.filled(bloodorrent.api.HISTORY, 8u64), 150, 1, 8)
+    assert !wide[0].contains(" ")
 }

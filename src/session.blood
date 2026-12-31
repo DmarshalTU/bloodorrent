@@ -11,17 +11,15 @@ pub struct Task {
     options: bloodorrent.swarm.Options
     port: u16
     use_dht: bool
+    use_lan: bool = false
     /// Where DHT nodes are remembered.
     dht_cache: str
-}
-
-/// What all torrents share with whoever runs them.
-pub struct Shared {
-    reports: std.sync.Channel<bloodorrent.swarm.Report>
-    /// Indexed by `Task.id`.
-    stops: Vec<std.sync.Atomic<u64>>
-    down: bloodorrent.limiter.Limiter
-    up: bloodorrent.limiter.Limiter
+    /// Move the files here before anything else, if it isn't empty.
+    move_to: str = ""
+    /// Other folders that have some of the files.
+    parts: Vec<str> = []
+    /// Only move or check the files.
+    briefly: bool = false
 }
 
 /// Threads that check and save pieces.
@@ -33,21 +31,22 @@ const GOODBYE_TIMEOUT_MS: u64 = 2_000
 /// say that we have everything.
 const LEFT_UNKNOWN: u64 = 16_384
 
-pub bundle Access = { bloodorrent.swarm.Access, bloodorrent.tracker.Access, std.tasks.Tasks }
+pub bundle Access = { bloodorrent.swarm.Access, bloodorrent.tracker.Access, bloodorrent.dht.Access, bloodorrent.lan.Access, std.tasks.Tasks }
 
-/// Runs a torrent until it's finished or stopped. The last report is always `Ended`.
-pub fn run(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter) needs { Access } {
-    let end = try { download(t, reports, stop, down, up)? } catch {
-        std.sys.IoError { path, kind } => failed(if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" })
-        bloodorrent.metainfo.Invalid { why } => failed(why.clone())
-        std.os.Errno { .. } => failed("no random numbers")
+/// Runs a torrent until it's finished or stopped. The last report is always `Ended`. The limits, the
+/// router and the DHT node are shared by all sessions.
+pub fn run(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter, router: std.sync.Mutex<bloodorrent.ports.Board>, node: bloodorrent.node.Handle) needs { Access } {
+    let end = try { download(t, reports, stop, down, up, router, node)? } catch {
+        std.sys.IoError { path, kind } => ended(if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" })
+        bloodorrent.metainfo.Invalid { why } => ended(why.clone())
+        std.os.Errno { .. } => ended("no random numbers")
     }
     let _ = reports.try_send(bloodorrent.swarm.Report { id: t.id, event: end })
 }
 
-priv fn failed(move why: str) -> bloodorrent.swarm.Event { .Ended { finished: false, trouble: why, downloaded: 0, uploaded: 0 } }
+priv fn ended(move why: str) -> bloodorrent.swarm.Event { .Ended { finished: false, trouble: why, downloaded: 0, uploaded: 0, seeded: 0 } }
 
-priv fn download(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter) -> bloodorrent.swarm.Event needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, std.os.Errno } {
+priv fn download(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, stop: std.sync.Atomic<u64>, down: bloodorrent.limiter.Limiter, up: bloodorrent.limiter.Limiter, router: std.sync.Mutex<bloodorrent.ports.Board>, node: bloodorrent.node.Handle) -> bloodorrent.swarm.Event needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid, std.os.Errno } {
     let totals = bloodorrent.swarm.Totals { downloaded: std.sync.Atomic.new(0), uploaded: std.sync.Atomic.new(0), left: std.sync.Atomic.new(LEFT_UNKNOWN) }
     let news: std.sync.Channel<bloodorrent.swarm.News> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move news)
@@ -55,7 +54,11 @@ priv fn download(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, s
     defer std.sync.Channel.release(move jobs)
     let results: std.sync.Channel<bloodorrent.storage.Checked> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move results)
-    let links = bloodorrent.swarm.Links { id: t.id, news, jobs, results, reports, totals, stop, run: t.run, down, up }
+    let fetched: std.sync.Channel<bloodorrent.web.Fetched> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move fetched)
+    let fetches: std.sync.Channel<bloodorrent.web.Fetch> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move fetches)
+    let links = bloodorrent.swarm.Links { id: t.id, news, jobs, results, fetches, fetched, reports, totals, stop, run: t.run, down, up }
 
     // Two sessions of one torrent would write over each other's files.
     let lock_path = "${t.options.saved}.lock"
@@ -67,21 +70,51 @@ priv fn download(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, s
         e => fail e
     }
 
+    let options = t.options.clone()
+    if !t.move_to.is_empty() || !t.parts.is_empty() {
+        let to = if t.move_to.is_empty() { options.dir.clone() } else { t.move_to.clone() }
+        let folders = t.parts.clone()
+        folders.push(options.dir.clone())
+        // Whether it worked, or why not. An `IoError` can come when a part of the files is already there.
+        let trouble: Option<(str, bool)> = .None
+        if t.torrent.info is .Some(info) {
+            try { if !bloodorrent.files.gather(info, folders, to, links)? { return ended("") } } catch {
+                bloodorrent.metainfo.Invalid { why } => trouble = .Some((why.clone(), false))
+                std.sys.IoError { path, kind } => trouble = .Some(("$path: ${kind.message()}", true))
+            }
+            if trouble is .Some((why, begun)) {
+                if to == options.dir { return ended("the files are in several folders: $why") }
+                if begun { folders.push(to.clone()) }
+                if !bloodorrent.files.gather(info, folders, options.dir, links)? { return ended("") }
+            }
+        }
+        if trouble is .Some((why, _)) { links.tell(.Stuck(why.clone())) } else {
+            options.dir = to.clone()
+            links.tell(.Moved(to.clone()))
+        }
+        if t.briefly && !options.recheck { return ended("") }
+    }
+
     let random = std.sys.Random.bytes(20)?
     let dice = std.bytes.Reader.new(random)
     let peer_id = new_peer_id(random)
-    let (listener, port) = listen(t.port)
-    defer close_listener(listener)
-    let s = bloodorrent.swarm.new(t.torrent.info_hash, peer_id, port, dice.u64_be() ?? 1)
+    let (doors, port) = open_doors(t.port, options.utp)
+    defer close_doors(doors)
+    let s = bloodorrent.swarm.new(t.torrent.info_hash, bloodorrent.saved.hash_of(t.torrent).len() == 64, peer_id, port, dice.u64_be() ?? 1)
     defer bloodorrent.storage.close_all(mut s.store)
+    s.add_web(t.torrent.web)
     let private = false
     if t.torrent.info is .Some(info) {
         private = info.private
-        if !bloodorrent.swarm.begin(mut s, info.clone(), t.options, links)? { return .Ended { finished: false, trouble: "", downloaded: 0, uploaded: 0 } }
+        if !bloodorrent.swarm.know(mut s, info.clone(), options, links)? { return ended("") }
         totals.left.store(s.pieces.missing, .Relaxed)
-        if s.pieces.left == 0 && !t.options.seed { return .Ended { finished: true, trouble: "", downloaded: 0, uploaded: 0 } }
-    }
-    for a in t.torrent.peers { bloodorrent.swarm.enqueue(mut s, a) }
+        if t.briefly || (s.pieces.left == 0 && !options.seed) {
+            bloodorrent.swarm.publish(mut s, links)
+            bloodorrent.swarm.finish(mut s, options)?
+            return .Ended { finished: s.pieces.left == 0, trouble: "", downloaded: 0, uploaded: 0, seeded: 0 }
+        }
+    } else if t.briefly { return ended("") }
+    for a in t.torrent.peers { bloodorrent.swarm.enqueue(mut s, a, 0, options) }
 
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
@@ -92,7 +125,18 @@ priv fn download(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, s
         left: totals.left.load(.Relaxed), event: .Started,
     }
     let node_id = std.crypto.sha1(random)
-    let open_port: u16 = if listener < 0 { 0 } else { port }
+    let reachable = doors.tcp >= 0 || doors.tcp6 >= 0
+    let open_port: u16 = if reachable { port } else { 0 }
+    if reachable {
+        bloodorrent.ports.open(router, true, port)
+        if doors.udp >= 0 { bloodorrent.ports.open(router, false, port) }
+        if t.use_dht && !private { node.add(us.info_hash, port) }
+    }
+    defer { bloodorrent.ports.close(router, true, port); bloodorrent.ports.close(router, false, port); node.remove(us.info_hash) }
+
+    for url in t.torrent.trackers { if bloodorrent.tracker.is_supported(url) { s.note(short_name(url), "asking") } }
+    if t.use_dht && !private { s.note("DHT", "looking") }
+    if t.use_lan && !private { s.note("local network", "listening") }
 
     let answered: Vec<std.sync.Atomic<bool>> = []
     for _ in t.torrent.trackers { answered.push(std.sync.Atomic.new(false)) }
@@ -107,53 +151,88 @@ priv fn download(t: Task, reports: std.sync.Channel<bloodorrent.swarm.Report>, s
         if t.use_dht && !private {
             tasks.push_linear(fork { bloodorrent.dht.follow(us.info_hash, node_id, open_port, t.dht_cache, news, waker) })
         }
+        if t.use_lan && !private && reachable { tasks.push_linear(fork { bloodorrent.lan.follow(us.info_hash, port, news, waker) }) }
         for _ in 0..std.num.clamp(std.tasks.Tasks.width() - 1, 1, MAX_WORKERS) {
             tasks.push_linear(fork { bloodorrent.storage.work(jobs, results, waker) })
+        }
+        for _ in 0..std.num.min(t.torrent.web.len(), bloodorrent.web.SERVERS) * bloodorrent.web.AT_ONCE {
+            tasks.push_linear(fork { bloodorrent.web.work(fetches, fetched, waker) })
         }
         defer join_all(move tasks)
         defer std.tasks.scope_token().cancel()
         defer jobs.close()
-        bloodorrent.swarm.run(mut s, mut poll, listener, links, t.options)?
+        defer fetches.close()
+        bloodorrent.swarm.run(mut s, mut poll, doors, links, options)?
     }
-    bloodorrent.swarm.save(s, t.options)?
+    // The workers may have saved more pieces since the swarm stopped.
+    while results.try_recv() is .Ok(r) { let _ = try bloodorrent.swarm.settle(mut s, r) }
+    bloodorrent.swarm.finish(mut s, options)?
     let last = now(us, totals, .Stopped)
     // When seeding, `follow` has already told them that the download completed.
     // Those that never answered don't know about us.
     let known: Vec<str> = []
     for i in 0..answered.len() { if has_answered(answered[i]) { known.push(t.torrent.trackers[i].clone()) } }
-    if finished && last.left == 0 { tell_all(known, now(us, totals, .Completed)) }
+    if finished && last.left == 0 && !options.seed { tell_all(known, now(us, totals, .Completed)) }
     tell_all(known, last)
-    .Ended { finished, trouble: "", downloaded: s.downloaded, uploaded: s.uploaded }
+    .Ended { finished, trouble: "", downloaded: s.downloaded, uploaded: s.uploaded, seeded: s.seeded }
 }
 
-/// `-BO0200-` and 12 random characters.
+/// `-BO1000-` and 12 random characters.
 priv fn new_peer_id(random: [u8]) -> [u8; 20] {
-    let id: [u8; 20] = b"-BO0200-............"
+    let id: [u8; 20] = b"-BO1000-............"
     for i in 8..20 { id[i] = std.enc.hex_digit_lower(random[i].to_u64() % 16) }
     id
 }
 
-/// Listens on `port` or one of the next `PORTS_TO_TRY`. The descriptor is -1 if they're all taken.
-priv fn listen(port: u16) -> (i32, u16) needs { std.sys.Net } {
+/// Opens `port`, or one of the next `PORTS_TO_TRY`, for TCP and UDP, over IPv4 and IPv6.
+priv fn open_doors(port: u16, utp: bool) -> (bloodorrent.swarm.Doors, u16) needs { std.sys.Net } {
+    let none = bloodorrent.swarm.Doors { tcp: -1, tcp6: -1, udp: -1, udp6: -1 }
     for i in 0..PORTS_TO_TRY {
         let p = port.to_u64() + i
         if p == 0 || p > 65535 { continue }
-        let fd: i32 = try {
-            let l = std.sys.Net.listen(std.sys.SocketAddr.unspecified(p.to_u16()), std.sys.ListenOptions {})?
-            errdefer std.sys.Net.close_quiet(move l)
-            // Otherwise accepting would wait for the next caller and stop everything else.
-            std.sys.Net.set_nonblocking(l, true)?
-            std.os.into_raw(move l)
-        } catch { std.sys.IoError { .. } => -1 }
-        if fd >= 0 { return (fd, p.to_u16()) }
+        let (v4, v6) = (std.sys.SocketAddr.unspecified(p.to_u16()), std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets([0; 16]), p.to_u16()))
+        let d = none
+        d.tcp = listen(v4, .None)
+        if d.tcp < 0 { continue }
+        if utp {
+            d.udp = bind(v4)
+            if d.udp < 0 { close_doors(d); continue }
+            d.udp6 = bind(v6)
+        }
+        // Not every computer has IPv6, so it's no trouble if that fails.
+        d.tcp6 = listen(v6, .Some(true))
+        return (d, p.to_u16())
     }
-    (-1, port)
+    (none, port)
 }
 
-priv fn close_listener(raw: i32) needs { std.sys.Net } {
-    if raw < 0 { return }
-    let fd = std.os.from_raw(raw)
-    std.sys.Net.close_quiet(move fd)
+priv fn listen(addr: std.sys.SocketAddr, v6_only: Option<bool>) -> i32 needs { std.sys.Net } {
+    try {
+        let l = std.sys.Net.listen(addr, std.sys.ListenOptions { v6_only })?
+        errdefer std.sys.Net.close_quiet(move l)
+        // Otherwise accepting would wait for the next caller and stop everything else.
+        std.sys.Net.set_nonblocking(l, true)?
+        std.os.into_raw(move l)
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+priv fn bind(addr: std.sys.SocketAddr) -> i32 needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.socket(addr.family(), .Datagram)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        if !addr.is_v4() { std.sys.Net.set_v6_only(fd, true)? }
+        std.sys.Net.bind(fd, addr)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.os.into_raw(move fd)
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+priv fn close_doors(d: bloodorrent.swarm.Doors) needs { std.sys.Net } {
+    for raw in [d.tcp, d.tcp6, d.udp, d.udp6] {
+        if raw < 0 { continue }
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
 }
 
 priv fn now(us: bloodorrent.tracker.Announce, totals: bloodorrent.swarm.Totals, event: bloodorrent.tracker.Event) -> bloodorrent.tracker.Announce {
@@ -180,12 +259,14 @@ priv fn follow(url: str, us: bloodorrent.tracker.Announce, totals: bloodorrent.s
             event = .None
             failures = 0
             answered.store(true, .Relaxed)
-            let _ = news.try_send(if r.peers.is_empty() { .Trouble("${short_name(url)}: no peers yet") } else { .Peers(r.peers.clone()) })
+            let state = if r.peers.is_empty() { "no peers yet" } else { "${r.peers.len()} peers" }
+            let _ = news.try_send(.State { name: short_name(url), state, bad: r.peers.is_empty() })
+            let _ = news.try_send(.Peers(r.peers.clone()))
             r.interval
         } catch {
             // Dead trackers are common, so they're tried less and less often.
             bloodorrent.tracker.Refused { why } => {
-                let _ = news.try_send(.Trouble("${short_name(url)}: $why"))
+                let _ = news.try_send(.State { name: short_name(url), state: why.clone(), bad: true })
                 failures = std.num.min(failures + 1, 10)
                 10 * failures * failures
             }

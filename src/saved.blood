@@ -9,8 +9,12 @@ pub struct Entry {
     dir: str
     trackers: Vec<str>
     peers: Vec<str>
+    /// Web servers that have the files too.
+    web: Vec<str> = []
     /// Numbers of the chosen files, counted from 1. None means all.
     only: Vec<u64>
+    /// Numbers of the files to download first.
+    high: Vec<u64> = []
     seed: bool
     in_order: bool
     paused: bool
@@ -19,6 +23,15 @@ pub struct Entry {
     /// Its size and what was missing then, to show while it isn't running.
     size: u64 = 0
     left: u64 = 0
+    /// Bytes sent, and seconds spent seeding, in all runs so far.
+    uploaded: u64 = 0
+    seeded: u64 = 0
+    /// What was sent before the user asked to seed again; it doesn't count for the ratio.
+    ratio_from: u64 = 0
+    /// Where its files have to move before it goes on.
+    move_to: str = ""
+    /// Other folders that have some of its files, as a move was broken off.
+    parts: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -30,11 +43,24 @@ pub fn folder() -> str needs { std.sys.Env } { std.path.join(std.sys.state_dir()
 /// The start of the paths of a torrent's own files.
 pub fn prefix(folder: str, info_hash: [u8]) -> str { std.path.join(folder, bloodorrent.metainfo.hex(info_hash)) }
 
+/// The hash that names a torrent in the list: v1 if it has one, or else the whole v2 hash.
+pub fn hash_of(t: bloodorrent.metainfo.Torrent) -> str {
+    if t.hash2 is .Some(h) { if bloodorrent.wire.same(h[0..20], t.info_hash) { return bloodorrent.metainfo.hex(h) } }
+    bloodorrent.metainfo.hex(t.info_hash)
+}
+
+/// Keeps what a magnet link doesn't have, so that going on later doesn't depend on finding a peer.
+pub fn keep(prefix: str, info: bloodorrent.metainfo.Info) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bloodorrent.storage.keep_info("$prefix.info", info)?
+    bloodorrent.storage.keep_layers("$prefix.layers", info)?
+}
+
 /// The info dictionary kept for a torrent, if it's there and right.
 pub fn info(folder: str, info_hash: [u8]) -> Option<bloodorrent.metainfo.Info> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read("${prefix(folder, info_hash)}.info") ?? return .None
-    if !bloodorrent.wire.same(std.crypto.sha1(raw), info_hash) { return .None }
-    (try bloodorrent.metainfo.parse_info(raw)).ok()
+    // What a v2 torrent has besides its info dictionary.
+    let layers = std.sys.Fs.read("${prefix(folder, info_hash)}.layers") ?? []
+    bloodorrent.metainfo.info_for(info_hash, raw, layers) ?? .None
 }
 
 /// Reads a `.torrent` file or a magnet link, completed with what's known from before.
@@ -46,10 +72,19 @@ pub fn load(folder: str, source: str) -> bloodorrent.metainfo.Torrent needs { st
     t
 }
 
+/// A torrent with what's in it, if that's known by now.
+pub fn with_info(folder: str, t: bloodorrent.metainfo.Torrent) -> bloodorrent.metainfo.Torrent needs { std.sys.Fs } {
+    let full = t.clone()
+    if full.info is .None { full.info = info(folder, t.info_hash) }
+    full
+}
+
 /// Deletes what's kept for a torrent. The download itself stays.
 pub fn forget(folder: str, hash: str) needs { std.sys.Fs } {
+    // Files are named after the hash that peers use, which is the start of a v2 hash.
+    let name = hash[..std.num.min(hash.len(), 40)].clone()
     for f in std.sys.Fs.list(folder) ?? [] {
-        if f.name.starts_with("$hash.") { let _ = try std.sys.Fs.remove(std.path.join(folder, f.name)) }
+        if f.name.starts_with("$name.") { let _ = try std.sys.Fs.remove(std.path.join(folder, f.name)) }
     }
 }
 
@@ -64,13 +99,23 @@ pub fn read(folder: str) -> State needs { std.sys.Fs } fails { std.sys.IoError, 
 
 /// The torrent of an entry, with its info if that's known.
 pub fn Entry.torrent(e: Entry, folder: str) -> bloodorrent.metainfo.Torrent needs { std.sys.Fs } fails { bloodorrent.metainfo.Invalid } {
-    let t = bloodorrent.metainfo.parse_magnet("magnet:?xt=urn:btih:${e.hash}")?
-    t.name = e.name.clone()
-    t.trackers = e.trackers.clone()
+    let t = e.bare()?
     for p in e.peers { if (try std.sys.SocketAddr.parse(p)).ok() is .Some(addr) { t.peers.push(addr) } }
     t.info = info(folder, t.info_hash)
     t
 }
+
+/// The torrent of an entry, without its info.
+priv fn Entry.bare(e: Entry) -> bloodorrent.metainfo.Torrent fails { bloodorrent.metainfo.Invalid } {
+    let t = bloodorrent.metainfo.parse_magnet("magnet:?xt=${if e.hash.len() == 64 { "urn:btmh:1220" } else { "urn:btih:" }}${e.hash}")?
+    t.name = e.name.clone()
+    t.trackers = e.trackers.clone()
+    t.web = e.web.clone()
+    t
+}
+
+/// A link to share the torrent with.
+pub fn Entry.magnet(e: Entry) -> str { bloodorrent.metainfo.magnet(e.bare() ?? return "") }
 
 pub fn write(folder: str, s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?

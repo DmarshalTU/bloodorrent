@@ -1,0 +1,99 @@
+/// Web seeds (BEP 19): ordinary web servers that have the torrent's files. Whole pieces are asked
+/// for with HTTP ranges.
+namespace bloodorrent.web
+
+/// A run of bytes in one file, as named in the torrent.
+pub struct Part { path: str, from: u64, len: u64, size: u64 }
+
+/// Pieces to fetch from the server `seed`, which is at `url`.
+pub struct Fetch { seed: u64, url: str, first: u64, count: u64, parts: Vec<Part> }
+
+/// What came of a fetch. `data` is empty if there was trouble.
+pub struct Fetched { seed: u64, first: u64, count: u64, data: std.bytes.Bytes, trouble: str }
+
+/// How many servers are used at a time, how many requests each gets at once, and about how much each is for.
+pub const SERVERS: u64 = 4
+pub const AT_ONCE: u64 = 2
+pub const FETCH_SIZE: u64 = 4_194_304
+const TIMEOUT_MS: u64 = 60_000
+
+/// The parts of files that pieces `first` to `first + count - 1` are made of.
+pub fn fetch(info: bloodorrent.metainfo.Info, seed: u64, url: str, first: u64, count: u64) -> Fetch {
+    let parts: Vec<Part> = []
+    let last = first + count - 1
+    let (at, end) = (first * info.piece_len, last * info.piece_len + info.size_of(last))
+    for f in info.files {
+        let (from, to) = (std.num.max(at, f.start), std.num.min(end, f.start + f.len))
+        if from < to { parts.push(Part { path: if f.pad { "" } else { f.path.clone() }, from: from - f.start, len: to - from, size: f.len }) }
+    }
+    Fetch { seed, url: url.clone(), first, count, parts }
+}
+
+/// Where `path` is on the server at `url`. A link to a single file may name the file itself.
+priv fn address(url: str, path: str) -> str {
+    if !url.ends_with("/") && !path.contains("/") { return url.clone() }
+    let out = url.clone()
+    if !out.ends_with("/") { out.push("/") }
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.enc.push_percent_bytes(mut out, part, .Component)
+    }
+    out
+}
+
+/// Fetches what's asked for until `fetches` is closed.
+pub fn work(fetches: std.sync.Channel<Fetch>, results: std.sync.Channel<Fetched>, waker: std.sys.Waker) needs { http.Client, std.tasks.Tasks } {
+    loop {
+        let f = fetches.recv() ?? return
+        let data = std.bytes.Bytes.new()
+        let trouble = ""
+        for p in f.parts {
+            // Padding is zeros, and never on the server.
+            if p.path.is_empty() { for _ in 0..p.len { data.push_byte(0) }; continue }
+            trouble = get(f.url, p, mut data)
+            if !trouble.is_empty() { data.clear(); break }
+        }
+        let _ = results.try_send(Fetched { seed: f.seed, first: f.first, count: f.count, data, trouble })
+        waker.wake()
+    }
+}
+
+/// Appends a part of a file to `into`. Returns what went wrong, if anything.
+priv fn get(url: str, p: Part, mut into: std.bytes.Bytes) -> str needs { http.Client } {
+    let timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: TIMEOUT_MS, idle_ms: 20_000 }
+    try {
+        let req = http.ClientRequest.get(address(url, p.path))
+            .with_header("range", "bytes=${p.from}-${p.from + p.len - 1}")?
+            .with_header("accept-encoding", "identity")?
+            .with_timeout(timeout)
+            .with_max_response_bytes(p.len)
+        let resp = http.execute_with_redirects(req, http.RedirectConfig { allow_https_downgrade: true })?
+        let whole = resp.status == 200 && p.from == 0 && p.len == p.size
+        if resp.status != 206 && !whole { return "HTTP status ${resp.status}" }
+        if resp.bytes().len() != p.len { return "sent the wrong amount of data" }
+        into.push_bytes(resp.bytes())
+        ""
+    } catch {
+        http.ClientError.Request { kind, .. } => bloodorrent.tracker.http_trouble(kind)
+        http.ClientError.Response { .. } => "broken HTTP reply"
+        _ => "bad address"
+    }
+}
+
+test "file addresses" {
+    assert address("http://h/a.iso", "a.iso") == "http://h/a.iso"
+    assert address("http://h/d/", "a b.iso") == "http://h/d/a%20b.iso"
+    assert address("http://h/d", "t/s/x#1") == "http://h/d/t/s/x%231"
+}
+
+test "fetches cover the files that pieces are in" {
+    let info = bloodorrent.metainfo.Info { name: "t", piece_len: 4, hashes: Vec.filled(60, 0), total: 10, private: false, raw: [], files: [] }
+    let files: Vec<(str, u64, u64)> = [("t/a", 0, 3), ("t/b", 3, 0), ("t/c", 3, 7)]
+    for (path, start, len) in files { info.files.push(bloodorrent.metainfo.File { path: path.clone(), start, len }) }
+    let f = fetch(info, 0, "", 0, 3)
+    assert f.parts.len() == 2 && f.parts[0].len == 3 && f.parts[1].from == 0 && f.parts[1].len == 7
+    let g = fetch(info, 0, "", 1, 1)
+    assert g.parts.len() == 1 && g.parts[0].path == "t/c" && g.parts[0].from == 1 && g.parts[0].len == 4
+}

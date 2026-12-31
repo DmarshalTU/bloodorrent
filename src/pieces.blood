@@ -78,6 +78,8 @@ struct Checking { piece: u64, senders: Vec<u64> }
 pub struct Pieces {
     piece_len: u64
     total: u64
+    /// With v2 rules, the length of each piece.
+    sizes: Vec<u32>
     /// One bit for each piece we have, first piece in the highest bit, as peers expect it.
     have: Vec<u8>
     state: Vec<u8>
@@ -98,6 +100,8 @@ pub struct Pieces {
     missing: u64
     /// Take the first missing piece next, not the rarest.
     in_order: bool
+    /// One bit for each piece to take before the others. Empty if there are none.
+    high: Vec<u8>
 }
 
 const GOT: u8 = 255
@@ -113,20 +117,26 @@ const DONE: u8 = 2
 const CHECKING: u8 = 3
 /// Not wanted.
 const SKIPPED: u8 = 4
+/// On its way from a web seed.
+const FETCHING: u8 = 5
 const MAX_SPARE: u64 = 16
 /// Stands for whoever sent the blocks of a piece that was saved unfinished.
 const UNKNOWN: u64 = 0
 
-pub fn new(piece_len: u64, total: u64) -> Pieces {
-    let count = (total + piece_len - 1) / piece_len
+pub fn new(piece_len: u64, total: u64) -> Pieces { with_sizes(piece_len, total, (total + piece_len - 1) / piece_len, []) }
+
+/// All the pieces of a torrent.
+pub fn of(info: bloodorrent.metainfo.Info) -> Pieces { with_sizes(info.piece_len, info.total, info.count(), info.sizes.clone()) }
+
+priv fn with_sizes(piece_len: u64, total: u64, count: u64, move sizes: Vec<u32>) -> Pieces {
     let need: Vec<u8> = Vec.filled((count + 7) / 8, 0)
     for i in 0..count { set_bit(mut need, i) }
     Pieces {
-        piece_len, total,
+        piece_len, total, sizes,
         have: Vec.filled((count + 7) / 8, 0),
         state: Vec.filled(count, MISSING),
         peers_with: Vec.filled(count, 0),
-        active: [], checking: [], spare: [], need, untouched: count, left: total, missing: total, in_order: false,
+        active: [], checking: [], spare: [], need, untouched: count, left: total, missing: total, in_order: false, high: [],
     }
 }
 
@@ -143,7 +153,9 @@ priv fn clear_bit(mut bits: Vec<u8>, i: u64) {
 }
 
 pub fn Pieces.count(p: Pieces) -> u64 { p.state.len() }
-pub fn Pieces.size_of(p: Pieces, piece: u64) -> u64 { std.num.min(p.piece_len, p.total - piece * p.piece_len) }
+pub fn Pieces.size_of(p: Pieces, piece: u64) -> u64 {
+    if p.sizes.is_empty() { std.num.min(p.piece_len, p.total - piece * p.piece_len) } else { p.sizes[piece].to_u64() }
+}
 pub fn Pieces.is_done(p: Pieces, piece: u64) -> bool { p.state[piece] == DONE }
 
 /// Marks a piece as on disk.
@@ -164,6 +176,12 @@ pub fn Pieces.skip(mut p: Pieces, piece: u64) {
     p.untouched -= 1
     p.left -= p.size_of(piece)
     clear_bit(mut p.need, piece)
+}
+
+/// Has a piece taken before those that aren't marked like this.
+pub fn Pieces.prefer(mut p: Pieces, piece: u64) {
+    if p.high.is_empty() { p.high = Vec.filled(p.have.len(), 0) }
+    set_bit(mut p.high, piece)
 }
 
 /// Bytes in all the wanted pieces.
@@ -197,7 +215,7 @@ pub fn Pieces.next(mut p: Pieces, bits: [u8], asked: Requests, now: u64, late: u
         if p.free_block(k) is .Some(b) { return .Some(p.ask(k, b, now)) }
     }
     if p.untouched > 0 {
-        let .Some(piece) = (if p.in_order { p.first(bits) } else { p.rarest(bits, mut rng) }) else { return .None }
+        let .Some(piece) = p.pick(bits, mut rng) else { return .None }
         let size = p.size_of(piece)
         let blocks = (size + bloodorrent.metainfo.BLOCK - 1) / bloodorrent.metainfo.BLOCK
         p.state[piece] = ACTIVE
@@ -229,7 +247,8 @@ priv fn was_asked(asked: Requests, piece: u64, begin: u64) -> bool {
     false
 }
 
-priv fn Pieces.buffer(mut p: Pieces, size: u64) -> std.bytes.Bytes {
+/// Room for a piece. What's in it doesn't matter, as it gets overwritten.
+pub fn Pieces.buffer(mut p: Pieces, size: u64) -> std.bytes.Bytes {
     if size == p.piece_len {
         if (try p.spare.pop()).ok() is .Some(b) { return b }
     }
@@ -249,6 +268,25 @@ priv fn Pieces.ask(mut p: Pieces, k: u64, b: u64, now: u64) -> bloodorrent.wire.
     let begin = b * bloodorrent.metainfo.BLOCK
     let piece = p.active[k].piece
     bloodorrent.wire.Block { piece, begin, len: std.num.min(bloodorrent.metainfo.BLOCK, p.size_of(piece) - begin) }
+}
+
+/// The piece to start next with a peer that has `bits`.
+priv fn Pieces.pick(p: Pieces, bits: [u8], mut rng: std.rand.Rng) -> Option<u64> {
+    if !p.high.is_empty() {
+        let both: Vec<u8> = Vec.with_capacity(p.high.len())
+        let any: u8 = 0
+        for i in 0..p.high.len() {
+            let b = if i < bits.len() { bits[i] & p.high[i] & p.need[i] } else { 0 }
+            any |= b
+            both.push(b)
+        }
+        if any != 0 { if p.pick_from(both, mut rng) is .Some(piece) { return .Some(piece) } }
+    }
+    p.pick_from(bits, mut rng)
+}
+
+priv fn Pieces.pick_from(p: Pieces, bits: [u8], mut rng: std.rand.Rng) -> Option<u64> {
+    if p.in_order { p.first(bits) } else { p.rarest(bits, mut rng) }
 }
 
 /// The unstarted piece fewest peers have, picked at random among equals so that peers don't all
@@ -286,6 +324,43 @@ pub fn Pieces.release(mut p: Pieces, b: bloodorrent.wire.Block) {
     if p.active[k].blocks[i] == GOT || p.active[k].blocks[i] == 0 { return }
     p.active[k].blocks[i] -= 1
     if p.active[k].blocks[i] == 0 { p.active[k].first_free = std.num.min(p.active[k].first_free, i) }
+}
+
+/// Takes up to `most` pieces in a row for a web seed: from the start of the longest gap, so that
+/// peers and web seeds rarely get in each other's way.
+pub fn Pieces.claim(mut p: Pieces, most: u64) -> Option<(u64, u64)> {
+    if p.untouched == 0 { return .None }
+    let (best, length): (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < p.count() {
+        if p.state[i] != MISSING { i += 1; continue }
+        let from = i
+        while i < p.count() && p.state[i] == MISSING { i += 1 }
+        let urgent = p.in_order || (!p.high.is_empty() && has_bit(p.high, from))
+        if i - from > length || urgent { best = from; length = i - from }
+        if urgent { break }
+    }
+    if length == 0 { return .None }
+    let count = std.num.min(length, most)
+    for k in best..best + count { p.state[k] = FETCHING }
+    p.untouched -= count
+    .Some((best, count))
+}
+
+/// Gives back a claimed piece that a web seed won't send. Nothing happens if it's no longer claimed.
+pub fn Pieces.unclaim(mut p: Pieces, piece: u64) {
+    if p.state[piece] != FETCHING { return }
+    p.state[piece] = MISSING
+    p.untouched += 1
+}
+
+/// Takes in a whole piece from a web seed. False if it's no longer needed.
+pub fn Pieces.fetched(mut p: Pieces, piece: u64, sender: u64) -> bool {
+    // One that took so long that it was given back is as welcome.
+    if p.state[piece] == MISSING { p.untouched -= 1 } else if p.state[piece] != FETCHING { return false }
+    p.state[piece] = CHECKING
+    p.checking.push(Checking { piece, senders: [sender] })
+    true
 }
 
 /// What became of a block that arrived.
@@ -438,6 +513,39 @@ test "skipped pieces aren't asked for, and pieces can come in order" {
     assert a.piece == 1 && b.piece == 3
     p.mark_done(0)
     assert p.left == 32768 && p.missing == 16384 * 3
+}
+
+test "pieces that matter most come first, whoever has them" {
+    let p = new(16384, 16384 * 8)
+    let rng = std.rand.seeded(3)
+    let none = Requests.new()
+    p.count_peer(b"\xff", true)
+    p.prefer(6)
+    p.prefer(2)
+    let order: Vec<u64> = []
+    while p.next(b"\xff", none, 0, 2, mut rng) is .Some(b) { order.push(b.piece) }
+    assert order.len() == 8 && order[0] + order[1] == 8 && order[0] != order[1]
+    // Another peer doesn't have those.
+    let q = new(16384, 16384 * 8)
+    q.prefer(6)
+    let .Some(b) = q.next(b"\x80", none, 0, 2, mut rng) else { fail std.NotFound {} }
+    assert b.piece == 0
+}
+
+test "web seeds take the longest gap, and what they don't send is free again" {
+    let p = new(16384, 16384 * 8)
+    p.mark_done(2)
+    assert p.claim(3) == .Some((3, 3)) && p.untouched == 4
+    assert p.claim(3) == .Some((0, 2)) && p.claim(3) == .Some((6, 2)) && p.claim(3) is .None
+    p.unclaim(4)
+    p.unclaim(2)
+    // What comes late is still welcome, once.
+    assert p.untouched == 1 && p.fetched(4, 9) && p.untouched == 0 && !p.fetched(4, 9) && p.fetched(3, 9) && !p.fetched(3, 9)
+    let none = std.bytes.Bytes.new()
+    assert p.settle(4, false, none) == [9]
+    let data = std.bytes.Bytes.zeroed(16384)
+    assert p.settle(3, true, data) == [9] && p.is_done(3)
+    assert p.claim(1) == .Some((4, 1))
 }
 
 test "the rarest piece comes first, and started pieces are finished" {

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Uses a finished bloodorrent like a person would: seeds a torrent, downloads it through a tracker, stops, goes on and
-opens the full-screen view. Works on Linux, macOS and Windows, where the view needs `pip install pywinpty`.
+"""Uses a finished bloodorrent like a person would: makes a torrent, seeds it, downloads it through a tracker, stops, goes
+on, opens the full-screen view, and leaves the list running in the background. Works on Linux, macOS and Windows, where the
+view needs `pip install pywinpty`.
 usage: try.py PROGRAM"""
-import hashlib, http.server, os, pathlib, random, re, shutil, subprocess, sys, tempfile, threading, time
+import hashlib, http.server, json, os, pathlib, random, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 WINDOWS = os.name == "nt"
 PIECE = 1 << 18
@@ -36,6 +37,29 @@ def tracker(seeder):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server.server_port
+
+
+def background(program, env, torrent, out):
+    """Has the engine in the background check a finished download, and stops it."""
+    # Not captured with a pipe, which the engine would keep open.
+    with open(out / "said", "w") as said:
+        subprocess.run([program, "-b", "-o", str(out), str(torrent)], env=env, stdout=said, stderr=said, timeout=60)
+    said = (out / "said").read_text()
+    link = re.search(r"http://(\S+)/#(\w+)", said)
+    assert link, said
+    ask = urllib.request.Request(f"http://{link[1]}/api/state?id=0", headers={"Authorization": f"Bearer {link[2]}"})
+    end = time.time() + 20
+    while time.time() < end:
+        state = json.loads(urllib.request.urlopen(ask, timeout=10).read())
+        if state["torrents"] and state["torrents"][0]["kind"] == "Done":
+            break
+        time.sleep(0.2)
+    assert state["torrents"][0]["kind"] == "Done", state
+    assert state["free"] > 0, state
+    page = urllib.request.urlopen(f"http://{link[1]}/", timeout=10).read()
+    assert b"<title>" in page
+    stopped = subprocess.run([program, "--stop"], env=env, capture_output=True, text=True, timeout=40)
+    assert "stopped" in stopped.stdout, stopped
 
 
 def view(program, env):
@@ -104,7 +128,12 @@ def main():
     def env(who):
         folder = work / who
         folder.mkdir(exist_ok=True)
-        return {**os.environ, "TERM": "xterm-256color", "XDG_STATE_HOME": str(folder), "LOCALAPPDATA": str(folder)}
+        return {**os.environ, "TERM": "xterm-256color", "XDG_STATE_HOME": str(folder), "XDG_CONFIG_HOME": str(folder), "LOCALAPPDATA": str(folder), "APPDATA": str(folder)}
+
+    made = work / "made.torrent"
+    run = subprocess.run([program, "--create", str(work / "seed/try"), "-o", str(made), "--format", "hybrid"], env=env("maker"), capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0 and "urn:btmh:1220" in run.stdout and b"12:piece layers" in made.read_bytes(), run
+    print("ok creating a torrent")
 
     seed = subprocess.Popen(
         [program, "--no-dht", "-s", "-o", str(work / "seed"), "-p", str(seeder), str(torrent)],
@@ -124,6 +153,12 @@ def main():
             assert (work / "out/try" / name).read_bytes() == (work / "seed/try" / name).read_bytes(), name
         print("ok download, speed limit and going on after being killed:", rest.stdout.strip().splitlines()[-1])
         assert any((work / "leecher" / "bloodorrent").iterdir())
+        if socket.has_ipv6:
+            get = [program, "--no-dht", "-o", str(work / "out6"), "-p", str(seeder + 1), "--peer", f"[::1]:{seeder}", str(torrent)]
+            torrent.write_bytes(bencode({"info": info}))
+            rest = subprocess.run(get, env=env("leecher6"), capture_output=True, text=True, timeout=60)
+            assert rest.returncode == 0, rest
+            print("ok download over IPv6")
     finally:
         seed.kill()
         seed.wait()
@@ -139,6 +174,9 @@ def main():
     said = alone.communicate()[0].decode(errors="replace")
     assert "HTTP status 4" in said, said
     print("ok https tracker")
+
+    background(program, env("background"), torrent, work / "out")
+    print("ok engine in the background")
 
     shown, code = view(program, env("view"))
     assert "No torrents yet" in shown and code == 0, (shown[-1500:], code)

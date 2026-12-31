@@ -1,0 +1,591 @@
+/// Encrypted peer connections, as other clients speak them (Message Stream Encryption): both sides
+/// agree on a secret, prove they know the info hash, and go on with RC4 or in the clear. It hides
+/// the protocol from networks that slow BitTorrent down; it doesn't prove who the peer is.
+/// No sockets, clock or random source here.
+namespace bloodorrent.mse
+
+/// How many random bytes `Handshake.call` and `Handshake.answer` need.
+pub const RANDOM: u64 = PRIVATE + 4 + MAX_PAD
+
+/// A public key or a secret: a 768-bit number, highest byte first.
+const KEY: u64 = 96
+/// A private key.
+const PRIVATE: u64 = 20
+const MAX_PAD: u64 = 512
+const HASH: u64 = 20
+const PLAIN: u32 = 1
+const RC4: u32 = 2
+/// The zeros that show a side found the right RC4 key.
+const CHECK: u64 = 8
+
+/// The other side broke the protocol, or wants another torrent.
+@derive(Copy, Eq, Show)
+pub struct Broken {}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Go on when more bytes have arrived.
+    More
+    Done
+}
+
+/// What the other side has to send next.
+@derive(Copy, Eq)
+enum Stage {
+    /// Nothing: we go first.
+    Start
+    PublicKey
+    /// The end of its padding, which `mark` follows.
+    Mark
+    /// Which torrent the caller wants, and which encryption it can do.
+    Offer
+    /// The encryption the answering side chose.
+    Choice
+    /// Padding, and the length of what comes with the caller's handshake.
+    CallerPad(u64)
+    CallerFirst(u64)
+    AnswerPad(u64)
+    Finished
+}
+
+/// One side of the handshake. Call `take` once right away, as the caller has to send first, and
+/// then whenever bytes have arrived.
+pub struct Handshake {
+    /// Once the handshake is done, decrypts what arrives. None if that isn't encrypted.
+    incoming: Option<Cipher>
+    /// Once the handshake is done, encrypts what we send. None if that isn't encrypted.
+    outgoing: Option<Cipher>
+    priv stage: Stage
+    priv calling: bool
+    priv only_encrypted: bool
+    priv encrypt: bool
+    priv info_hash: [u8; 20]
+    priv random: Vec<u8>
+    priv first: Vec<u8>
+    priv secret: [u8; 96]
+    priv mark: Vec<u8>
+}
+
+/// We connected. `first` is sent along with the handshake to save a round trip.
+pub fn Handshake.call(info_hash: [u8; 20], random: [u8], first: [u8], only_encrypted: bool) -> Handshake requires random.len >= RANDOM && first.len <= 65535 {
+    Handshake { calling: true, stage: .Start, info_hash, first: first.to_vec(), ..blank(random, only_encrypted) }
+}
+
+/// They connected.
+pub fn Handshake.answer(random: [u8], only_encrypted: bool) -> Handshake requires random.len >= RANDOM { blank(random, only_encrypted) }
+
+priv fn blank(random: [u8], only_encrypted: bool) -> Handshake {
+    Handshake {
+        incoming: .None, outgoing: .None, stage: .PublicKey, calling: false, only_encrypted, encrypt: true,
+        info_hash: [0; 20], random: random[..RANDOM].to_vec(), first: [], secret: [0; 96], mark: [],
+    }
+}
+
+/// Whether a connection someone opened to us starts with the plain BitTorrent handshake. None
+/// if it takes more bytes to tell.
+pub fn looks_plain(inbox: [u8]) -> Option<bool> {
+    let same = std.bytes.common_prefix_len(inbox, bloodorrent.wire.PROTOCOL)
+    if same == bloodorrent.wire.PROTOCOL.len() { .Some(true) } else if same == inbox.len() { .None } else { .Some(false) }
+}
+
+/// Goes on with the handshake: uses up what it understands of `inbox` and adds what we have to
+/// send to `out`. Once it's done, `inbox` holds what came after the handshake, decrypted; bytes
+/// that arrive later have to go through `incoming`. When we answer, `info_hash` is the torrent
+/// the caller has to want; when we call, it's the one `Handshake.call` got that counts.
+pub fn Handshake.take(mut h: Handshake, mut inbox: std.bytes.Bytes, mut out: std.bytes.Bytes, info_hash: [u8; 20]) -> Step fails { Broken } {
+    if !h.calling { h.info_hash = info_hash }
+    while h.advance(mut inbox, mut out)? {}
+    if h.stage == .Finished { .Done } else { .More }
+}
+
+/// Handles what `stage` waits for. False if it hasn't all arrived, or there's nothing to wait for.
+priv fn Handshake.advance(mut h: Handshake, mut inbox: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool fails { Broken } {
+    match h.stage {
+        .Start => {
+            h.push_public_key(mut out)
+            h.stage = .PublicKey
+        }
+        .PublicKey => {
+            if inbox.len() < KEY { return false }
+            h.secret = power(inbox.view_range(0, KEY), h.random[..PRIVATE])
+            inbox.consume(KEY)
+            if h.calling { h.push_offer(mut out) } else {
+                h.push_public_key(mut out)
+                h.mark = hash(b"req1", h.secret, b"").to_vec()
+            }
+            h.stage = .Mark
+        }
+        .Mark => {
+            let most = MAX_PAD + h.mark.len()
+            let to = std.num.min(inbox.len(), most)
+            let at = std.bytes.find(inbox, 0, to, h.mark)
+            if at == to {
+                if to == most { fail Broken {} }
+                return false
+            }
+            inbox.consume(at + h.mark.len())
+            h.stage = if h.calling { .Choice } else { .Offer }
+        }
+        .Offer => {
+            if inbox.len() < HASH + CHECK + 6 { return false }
+            if !std.bytes.eq(inbox.view_range(0, HASH), h.wanted()) { fail Broken {} }
+            inbox.consume(HASH)
+            h.set_ciphers()
+            apply_if(mut h.incoming, mut inbox, 0, CHECK + 6)
+            if std.bytes.load_u64_be(inbox, 0) != 0 { fail Broken {} }
+            let offered = std.bytes.load_u32_be(inbox, CHECK)
+            // In the clear if we may, as that's faster.
+            h.encrypt = h.only_encrypted || offered & PLAIN == 0
+            if h.encrypt && offered & RC4 == 0 { fail Broken {} }
+            h.stage = .CallerPad(pad_at(inbox, CHECK + 4)?)
+            inbox.consume(CHECK + 6)
+        }
+        .CallerPad(pad) => {
+            if inbox.len() < pad + 2 { return false }
+            apply_if(mut h.incoming, mut inbox, 0, pad + 2)
+            h.stage = .CallerFirst(std.bytes.load_u16_be(inbox, pad).to_u64())
+            inbox.consume(pad + 2)
+        }
+        .CallerFirst(len) => {
+            if inbox.len() < len { return false }
+            apply_if(mut h.incoming, mut inbox, 0, len)
+            h.push_choice(mut out)
+            h.finish(mut inbox, len)
+        }
+        .Choice => {
+            if inbox.len() < 6 { return false }
+            apply_if(mut h.incoming, mut inbox, 0, 6)
+            let choice = std.bytes.load_u32_be(inbox, 0)
+            if choice != RC4 && (choice != PLAIN || h.only_encrypted) { fail Broken {} }
+            h.encrypt = choice == RC4
+            h.stage = .AnswerPad(pad_at(inbox, 4)?)
+            inbox.consume(6)
+        }
+        .AnswerPad(pad) => {
+            if inbox.len() < pad { return false }
+            apply_if(mut h.incoming, mut inbox, 0, pad)
+            inbox.consume(pad)
+            h.finish(mut inbox, 0)
+        }
+        .Finished => return false
+    }
+    true
+}
+
+/// The first `clear` bytes of `inbox` are decrypted already.
+priv fn Handshake.finish(mut h: Handshake, mut inbox: std.bytes.Bytes, clear: u64) {
+    h.stage = .Finished
+    if !h.encrypt {
+        h.incoming = .None
+        h.outgoing = .None
+    }
+    apply_if(mut h.incoming, mut inbox, clear, inbox.len())
+}
+
+priv fn Handshake.push_public_key(h: Handshake, mut out: std.bytes.Bytes) {
+    let two: [u8; 96] = [0; 96]
+    two[95] = 2
+    out.push_bytes(power(two, h.random[..PRIVATE]))
+    out.push_bytes(h.random[PRIVATE + 4..][..h.pad_len(0)])
+}
+
+/// The caller's second message. The keys are known from here on.
+priv fn Handshake.push_offer(mut h: Handshake, mut out: std.bytes.Bytes) {
+    h.set_ciphers()
+    out.push_bytes(hash(b"req1", h.secret, b""))
+    out.push_bytes(h.wanted())
+    let from = out.len()
+    out.push_u64_be(0)
+    out.push_u32_be(if h.only_encrypted { RC4 } else { PLAIN | RC4 })
+    h.push_pad(mut out)
+    out.push_u16_be(h.first.len().to_u16())
+    out.push_bytes(h.first)
+    apply_if(mut h.outgoing, mut out, from, out.len())
+    // The answer starts with the same zeros, and this is how they look encrypted.
+    let zeros = std.bytes.Bytes.zeroed(CHECK)
+    apply_if(mut h.incoming, mut zeros, 0, CHECK)
+    h.mark = std.bytes.Bytes.into_vec(move zeros)
+}
+
+/// The answering side's second message.
+priv fn Handshake.push_choice(mut h: Handshake, mut out: std.bytes.Bytes) {
+    let from = out.len()
+    out.push_u64_be(0)
+    out.push_u32_be(if h.encrypt { RC4 } else { PLAIN })
+    h.push_pad(mut out)
+    apply_if(mut h.outgoing, mut out, from, out.len())
+}
+
+/// Padding that will be encrypted, so zeros will do.
+priv fn Handshake.push_pad(h: Handshake, mut out: std.bytes.Bytes) {
+    let len = h.pad_len(2)
+    out.push_u16_be(len.to_u16())
+    out.resize(out.len() + len, 0)
+}
+
+/// The length of our first (`at` is 0) or second (2) padding.
+priv fn Handshake.pad_len(h: Handshake, at: u64) -> u64 { std.bytes.load_u16_be(h.random, PRIVATE + at).to_u64() % (MAX_PAD + 1) }
+
+/// Names the torrent to those who know its info hash.
+priv fn Handshake.wanted(h: Handshake) -> [u8; 20] {
+    let name = hash(b"req2", h.info_hash, b"")
+    let cover = hash(b"req3", h.secret, b"")
+    for i in 0..HASH { name[i] ^= cover[i] }
+    name
+}
+
+priv fn Handshake.set_ciphers(mut h: Handshake) {
+    let (ours, theirs) = if h.calling { (b"keyA", b"keyB") } else { (b"keyB", b"keyA") }
+    h.outgoing = .Some(Cipher.new(hash(ours, h.secret, h.info_hash)))
+    h.incoming = .Some(Cipher.new(hash(theirs, h.secret, h.info_hash)))
+}
+
+priv fn pad_at(d: [u8], at: u64) -> u64 fails { Broken } {
+    let len = std.bytes.load_u16_be(d, at).to_u64()
+    if len > MAX_PAD { fail Broken {} }
+    len
+}
+
+priv fn hash(a: [u8], b: [u8], c: [u8]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    h.update(a)
+    h.update(b)
+    h.update(c)
+    h.finish()
+}
+
+/// RC4, one direction of a connection.
+pub struct Cipher {
+    priv s: [u32; 256]
+    // 32 bits each, which measured fastest.
+    priv i: u32
+    priv j: u32
+}
+
+/// The first 1024 bytes of an RC4 stream give away something about the key, so they're skipped.
+priv fn Cipher.new(key: [u8]) -> Cipher {
+    let c = Cipher.keyed(key)
+    let skipped = std.bytes.Bytes.zeroed(1024)
+    c.apply(mut skipped, 0, 1024)
+    c
+}
+
+priv fn Cipher.keyed(key: [u8]) -> Cipher {
+    let c = Cipher { s: [0; 256], i: 0, j: 0 }
+    for i in 0..256 { c.s[i] = i.to_u32() }
+    let j: u64 = 0
+    for i in 0..256 {
+        let x = c.s[i]
+        j = (j + x.to_u64() + key[i % key.len()].to_u64()) & 255
+        c.s[i] = c.s[j]
+        c.s[j] = x
+    }
+    c
+}
+
+/// Encrypts or decrypts the next bytes of the stream, `from..to` in `d`, in place.
+pub fn Cipher.apply(mut c: Cipher, mut d: std.bytes.Bytes, from: u64, to: u64) { c.run(mut d.slice_mut(from, to)) }
+
+/// `Cipher.apply`, or nothing on a connection that isn't encrypted.
+pub fn apply_if(mut c: Option<Cipher>, mut d: std.bytes.Bytes, from: u64, to: u64) {
+    let .Some(cipher) = std.mem.take(mut c) else { return }
+    cipher.apply(mut d, from, to)
+    c = .Some(move cipher)
+}
+
+priv fn Cipher.run(mut c: Cipher, mut d: [u8]) {
+    let i = c.i
+    let j = c.j
+    let at: u64 = 0
+    // Eight bytes at a time, as reading and writing each byte of `d` takes longer.
+    while d.len() - at >= 8 {
+        let word: u64 = 0
+        for k in 0..8 { word |= next(mut c.s, mut i, mut j) << (8 * k) }
+        std.bytes.store_u64_le_slice(mut d, at, std.bytes.load_u64_le(d, at) ^ word)
+        at += 8
+    }
+    for k in at..d.len() { d[k] ^= next(mut c.s, mut i, mut j).to_u8() }
+    c.i = i
+    c.j = j
+}
+
+/// The next byte of the stream.
+@inline(always) @overflow(wrap)
+priv fn next(mut s: [u32; 256], mut i: u32, mut j: u32) -> u64 {
+    i = (i + 1) & 255
+    let x = s[i.to_u64()]
+    j = (j + x) & 255
+    let y = s[j.to_u64()]
+    s[i.to_u64()] = y
+    s[j.to_u64()] = x
+    s[((x + y) & 255).to_u64()].to_u64()
+}
+
+/// 768-bit numbers have their lowest 64 bits first.
+const PRIME: [u64; 12] = [
+    0x0000000000090563, 0xf44c42e9a63a3621, 0xe485b576625e7ec6, 0x4fe1356d6d51c245,
+    0x302b0a6df25f1437, 0xef9519b3cd3a431b, 0x514a08798e3404dd, 0x020bbea63b139b22,
+    0x29024e088a67cc74, 0xc4c6628b80dc1cd1, 0xc90fdaa22168c234, 0xffffffffffffffff,
+]
+/// 2^1536 modulo the prime: `times` with it brings a number into Montgomery form.
+const INTO_FORM: [u64; 12] = [
+    0x95f0194046281a8e, 0xff0ca2a3d838c985, 0x6d9f175993af6d83, 0xd4c85168a99a751f,
+    0x3423ecee2ddc6158, 0xd515b23cd4ace6dd, 0x112ce56282e51749, 0x3361bff33a35e04b,
+    0xafbc083554e85ee3, 0xa95d0ecbc5679266, 0x8d001cb98c6f28c7, 0xa6130c9d54da3d53,
+]
+const ONE: [u64; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+/// -1 / PRIME modulo 2^64.
+const INVERSE: u64 = 0x6d5d6e6995075bb5
+
+/// `base` to the power of `exponent`, modulo the prime. Both have their highest byte first.
+priv fn power(base: [u8], exponent: [u8]) -> [u8; 96] {
+    let n: [u64; 12] = [0; 12]
+    for i in 0..12 { n[i] = std.bytes.load_u64_be(base, KEY - 8 - 8 * i) }
+    n = times(n, INTO_FORM)
+    let result = times(ONE, INTO_FORM)
+    for byte in exponent {
+        for bit in 0..8 {
+            result = times(result, result)
+            if byte & (128u8 >> bit.to_u8()) != 0 { result = times(result, n) }
+        }
+    }
+    result = times(result, ONE)
+    let out: [u8; 96] = [0; 96]
+    for i in 0..12 { std.bytes.store_u64_be_slice(mut out, KEY - 8 - 8 * i, result[i]) }
+    out
+}
+
+/// Montgomery multiplication: `a * b / 2^768` modulo the prime, which `b` has to be below.
+priv fn times(a: [u64; 12], b: [u64; 12]) -> [u64; 12] {
+    let t: [u64; 12] = [0; 12]
+    // The 769th bit of `t`, which stays below twice the prime.
+    let top: u64 = 0
+    for i in 0..12 {
+        let x = a[i]
+        let p = add_product(x, b[0], t[0], 0)
+        // Adding this many primes makes the lowest 64 bits zero, so they can be dropped.
+        let m = p.lo.wrapping_mul(INVERSE)
+        let q = add_product(m, PRIME[0], p.lo, 0)
+        for k in 1..12 {
+            p = add_product(x, b[k], t[k], p.hi)
+            q = add_product(m, PRIME[k], p.lo, q.hi)
+            t[k - 1] = q.lo
+        }
+        let (sum, c) = std.u64.add_carry(p.hi, q.hi, 0)
+        let (high, d) = std.u64.add_carry(sum, top, 0)
+        t[11] = high
+        top = c + d
+    }
+    let less: [u64; 12] = [0; 12]
+    let borrow: u64 = 0
+    for i in 0..12 {
+        let (n, under) = std.u64.sub_borrow(t[i], PRIME[i], borrow)
+        less[i] = n
+        borrow = under
+    }
+    if top == 0 && borrow == 1 { t } else { less }
+}
+
+/// `a * b + c + d`, which always fits.
+@inline(always)
+priv fn add_product(a: u64, b: u64, c: u64, d: u64) -> std.u64.Wide {
+    let p = std.u64.mul_wide(a, b)
+    let (lo, x) = std.u64.add_carry(p.lo, c, 0)
+    let (low, y) = std.u64.add_carry(lo, d, 0)
+    std.u64.Wide { hi: p.hi + x + y, lo: low }
+}
+
+/// Bytes `from`, `from + 1`, ... for tests.
+priv fn counting(from: u64, len: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for i in 0..len { d.push(((from + i) & 255).to_u8()) }
+    d
+}
+
+test "RC4 matches known streams" {
+    let d = std.bytes.Bytes.new()
+    d.push_str("Plaintext")
+    let c = Cipher.keyed(b"Key")
+    // In two parts, as the position has to be kept.
+    c.apply(mut d, 0, 2)
+    c.apply(mut d, 2, 9)
+    assert std.enc.hex_str(d) == "bbf316e8d940af0ad3"
+    let long = std.bytes.Bytes.zeroed(5000)
+    let skipping = Cipher.new(counting(0, 20))
+    skipping.apply(mut long, 0, 13)
+    skipping.apply(mut long, 13, 5000)
+    assert std.enc.hex_str(std.crypto.sha1(long)) == "cf9acd0e2a0ed6adb1e41fd6f99cfcc65a749d6f"
+}
+
+test "the key exchange matches known numbers" {
+    let two: [u8; 96] = [0; 96]
+    two[95] = 2
+    let a = counting(1, 20)
+    let b = counting(200, 20)
+    let public_a = power(two, a)
+    let public_b = power(two, b)
+    assert std.enc.hex_str(public_a) == "96e112dab29e8c5272accb9b17b26887ce54a144a4e3b697c7d159b7a817e556b0918db2b4c658e02a87f7e5fb14b18a553e084cbf3dad2d30f16596ccb982d406258c61b30c5c1dae2ddc60bdbd48d79896312aad63238c39e1a633821eb693"
+    let secret = "2821a957fd9c8fd5c7c11aa203a8ea7381deb98dd43569f5e9564b001b40aff0708be4e5dcc07bf35d9bdb055a2ad2b989cf30456f27f00bd1bcc11bf22b75896c10732d840666bfd0731965a439f3c28ad5311d5d1a0f09baea34cbffd58af9"
+    assert std.enc.hex_str(power(public_b, a)) == secret && std.enc.hex_str(power(public_a, b)) == secret
+    // Larger than the prime.
+    let largest: [u8; 96] = [255; 96]
+    assert std.enc.hex_str(power(largest, a)) == "82c3267215ffe2bb1124e8b7660a70d0f7054e08ecf932d8a911fda3a2119ec818f216308807fb70d7442f161c57034ca27018e90b28e79b611a9fd9bbe5c62690d1da9006e8e79ba1b8ba2141742824a2af367fa3f3d37fecf996ba27c65e41"
+}
+
+/// Different bytes for each seed, for tests.
+priv fn noise(seed: u8, len: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let block = std.crypto.sha1([seed])
+    while d.len() < len {
+        for b in block { d.push(b) }
+        block = std.crypto.sha1(block)
+    }
+    d
+}
+
+/// Lets two sides talk, `chunk` bytes at a time. The answering side sends "welcome" right after
+/// its handshake, and the caller "thanks" after its own. Whether they encrypted that.
+priv fn talk(seed: u8, caller_only: bool, answerer_only: bool, chunk: u64) -> bool fails { Broken } {
+    let info_hash = std.crypto.sha1(b"torrent")
+    let first = noise(9, 68)
+    let a = Handshake.call(info_hash, noise(seed, RANDOM), first, caller_only)
+    let b = Handshake.answer(noise(seed + 1, RANDOM), answerer_only)
+    let to_a = std.bytes.Bytes.new()
+    let to_b = std.bytes.Bytes.new()
+    let got_a = std.bytes.Bytes.new()
+    let got_b = std.bytes.Bytes.new()
+    let done_a = a.take(mut got_a, mut to_b, info_hash)? == .Done
+    let done_b = false
+    let turns: u64 = 0
+    while !done_a || !done_b {
+        turns += 1
+        if turns > 5000 { fail Broken {} }
+        if !done_b {
+            let n = std.num.min(chunk, to_b.len())
+            got_b.push_bytes(to_b.view_range(0, n))
+            to_b.consume(n)
+            done_b = b.take(mut got_b, mut to_a, info_hash)? == .Done
+            if done_b {
+                let more = std.bytes.Bytes.new()
+                more.push_str("welcome")
+                apply_if(mut b.outgoing, mut more, 0, 7)
+                to_a.push_bytes(more)
+            }
+        }
+        if !done_a {
+            let n = std.num.min(chunk, to_a.len())
+            got_a.push_bytes(to_a.view_range(0, n))
+            to_a.consume(n)
+            done_a = a.take(mut got_a, mut to_b, info_hash)? == .Done
+        }
+    }
+    // What hadn't arrived when the caller was done.
+    let rest = to_a.len()
+    apply_if(mut a.incoming, mut to_a, 0, rest)
+    got_a.push_bytes(to_a)
+    assert std.bytes.eq(got_a, b"welcome")
+    assert to_b.is_empty() && std.bytes.eq(got_b, first)
+    to_b.push_str("thanks")
+    apply_if(mut a.outgoing, mut to_b, 0, 6)
+    apply_if(mut b.incoming, mut to_b, 0, 6)
+    assert std.bytes.eq(to_b, b"thanks")
+    assert a.incoming.is_some() == b.outgoing.is_some() && a.outgoing.is_some() == b.incoming.is_some()
+    a.incoming.is_some()
+}
+
+test "both sides agree, whatever they insist on and however the bytes arrive" {
+    for chunk in [1u64, 7, 100_000] {
+        for seed in 0u8..4 {
+            assert !talk(seed, false, false, chunk)?
+            assert talk(seed, true, false, chunk)?
+            assert talk(seed, false, true, chunk)?
+            assert talk(seed, true, true, chunk)?
+        }
+    }
+}
+
+test "what follows the caller's handshake in the same packet is decrypted" {
+    let info_hash = std.crypto.sha1(b"torrent")
+    let a = Handshake.call(info_hash, noise(1, RANDOM), b"hello", true)
+    let b = Handshake.answer(noise(2, RANDOM), true)
+    let to_a = std.bytes.Bytes.new()
+    let to_b = std.bytes.Bytes.new()
+    assert a.take(mut to_a, mut to_b, info_hash)? == .More
+    assert b.take(mut to_b, mut to_a, info_hash)? == .More
+    assert a.take(mut to_a, mut to_b, info_hash)? == .More
+    let ahead = std.bytes.Bytes.new()
+    ahead.push_str(" and more")
+    apply_if(mut a.outgoing, mut ahead, 0, 9)
+    to_b.push_bytes(ahead)
+    assert b.take(mut to_b, mut to_a, info_hash)? == .Done
+    assert std.bytes.eq(to_b, b"hello and more")
+}
+
+test "strangers and other torrents are refused" {
+    let info_hash = std.crypto.sha1(b"torrent")
+    let a = Handshake.call(info_hash, noise(1, RANDOM), b"hello", false)
+    let b = Handshake.answer(noise(2, RANDOM), false)
+    let to_a = std.bytes.Bytes.new()
+    let to_b = std.bytes.Bytes.new()
+    let _ = a.take(mut to_a, mut to_b, info_hash)?
+    let _ = b.take(mut to_b, mut to_a, info_hash)?
+    let _ = a.take(mut to_a, mut to_b, info_hash)?
+    assert (try b.take(mut to_b, mut to_a, std.crypto.sha1(b"another"))).is_err()
+    // Noise fails as soon as the padding is longer than allowed, and not before.
+    for calling in [true, false] {
+        let h = if calling { Handshake.call(info_hash, noise(1, RANDOM), b"", false) } else { Handshake.answer(noise(1, RANDOM), false) }
+        let most = KEY + MAX_PAD + if calling { CHECK } else { HASH }
+        let got = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        got.push_bytes(noise(3, 2000)[..most - 1])
+        assert h.take(mut got, mut out, info_hash)? == .More
+        got.push_byte(0)
+        assert (try h.take(mut got, mut out, info_hash)).is_err()
+    }
+}
+
+test "hostile fields are refused" {
+    let info_hash = std.crypto.sha1(b"torrent")
+    // What the caller offers, and how much padding it announces.
+    for (offer, pad, ok) in [(1u32, 512u16, true), (2, 0, true), (3, 513, false), (0, 0, false), (4, 0, false), (3, 65535, false)] {
+        let a = Handshake.call(info_hash, noise(1, RANDOM), b"", false)
+        let b = Handshake.answer(noise(2, RANDOM), false)
+        let to_a = std.bytes.Bytes.new()
+        let to_b = std.bytes.Bytes.new()
+        let _ = a.take(mut to_a, mut to_b, info_hash)?
+        let _ = b.take(mut to_b, mut to_a, info_hash)?
+        a.secret = power(to_a.view_range(0, KEY), a.random[..PRIVATE])
+        a.set_ciphers()
+        to_b.push_bytes(hash(b"req1", a.secret, b""))
+        to_b.push_bytes(a.wanted())
+        let from = to_b.len()
+        to_b.push_u64_be(0)
+        to_b.push_u32_be(offer)
+        to_b.push_u16_be(pad)
+        to_b.resize(to_b.len() + pad.to_u64() + 2, 0)
+        let to = to_b.len()
+        apply_if(mut a.outgoing, mut to_b, from, to)
+        let step = try b.take(mut to_b, mut to_a, info_hash)
+        assert step.is_ok() == ok
+        assert !ok || (b.stage == .Finished && b.outgoing.is_some() == (offer == 2))
+    }
+    // An answer that chooses what wasn't offered.
+    for (choice, ok) in [(2u32, true), (1, false), (3, false), (0, false)] {
+        let a = Handshake.call(info_hash, noise(1, RANDOM), b"", true)
+        a.stage = .Choice
+        a.set_ciphers()
+        let answer = std.bytes.Bytes.new()
+        answer.push_u32_be(choice)
+        answer.push_u16_be(0)
+        let same = Cipher.new(hash(b"keyB", a.secret, info_hash))
+        same.apply(mut answer, 0, 6)
+        let out = std.bytes.Bytes.new()
+        assert (try a.take(mut answer, mut out, info_hash)).is_ok() == ok
+    }
+}
+
+test "plain connections are told apart early" {
+    assert looks_plain(b"") is .None && looks_plain(b"\x13BitTor") is .None
+    assert looks_plain(b"\x13BitTorrent protocol\x00\x00") == .Some(true)
+    assert looks_plain(b"\x13BitX") == .Some(false) && looks_plain(b"\x00") == .Some(false)
+}

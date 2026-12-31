@@ -49,8 +49,12 @@ priv fn finish(get: bloodorrent.session.Task, down: u64, seconds: u64) -> End ne
     let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let limit = bloodorrent.limiter.new(down)
     let open = bloodorrent.limiter.new(0)
+    let ports = bloodorrent.ports.new()
+    defer bloodorrent.ports.release(move ports)
+    let node = bloodorrent.node.Handle.new()
+    defer bloodorrent.node.Handle.close(move node)
     scope {
-        let job = fork { bloodorrent.session.run(get, reports, stop, limit, open) }
+        let job = fork { bloodorrent.session.run(get, reports, stop, limit, open, ports, node) }
         defer std.tasks.Task.join_ok(move job)
         let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
         loop {
@@ -67,8 +71,12 @@ priv fn from_seeder(seed: bloodorrent.session.Task, get: bloodorrent.session.Tas
     defer std.sync.Channel.release(move reports)
     let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let open = bloodorrent.limiter.new(0)
+    let ports = bloodorrent.ports.new()
+    defer bloodorrent.ports.release(move ports)
+    let node = bloodorrent.node.Handle.new()
+    defer bloodorrent.node.Handle.close(move node)
     scope {
-        let job = fork { bloodorrent.session.run(seed, reports, stop, open, open) }
+        let job = fork { bloodorrent.session.run(seed, reports, stop, open, open, ports, node) }
         defer std.tasks.Task.join_ok(move job)
         defer stop.store(1, .Relaxed)
         // Its first progress report means that it's listening.
@@ -82,7 +90,7 @@ priv fn same_file(a: str, b: str, name: str) -> bool needs { std.sys.Fs } fails 
 }
 
 test "a torrent of several files arrives whole" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bloodorrent.sys.DiskSys, bloodorrent.sys.WinDiskSys, bloodorrent.lan.Winsock, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (a, b) = (tmp.join("a")?, tmp.join("b")?)
@@ -97,7 +105,7 @@ test "a torrent of several files arrives whole" {
 }
 
 test "a magnet link gets the file list from a peer, and keeps it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bloodorrent.sys.DiskSys, bloodorrent.sys.WinDiskSys, bloodorrent.lan.Winsock, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (a, b) = (tmp.join("a")?, tmp.join("b")?)
@@ -111,7 +119,7 @@ test "a magnet link gets the file list from a peer, and keeps it" {
 }
 
 test "a stopped download goes on where it was" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bloodorrent.sys.DiskSys, bloodorrent.sys.WinDiskSys, bloodorrent.lan.Winsock, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (a, b) = (tmp.join("a")?, tmp.join("b")?)
@@ -128,7 +136,7 @@ test "a stopped download goes on where it was" {
 }
 
 test "only the chosen files are downloaded" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bloodorrent.sys.DiskSys, bloodorrent.sys.WinDiskSys, bloodorrent.lan.Winsock, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (a, b) = (tmp.join("a")?, tmp.join("b")?)
@@ -156,7 +164,7 @@ priv fn send_rubbish(t: bloodorrent.metainfo.Torrent, port: u16, pieces: u64) ->
         while input.len() < bloodorrent.wire.HANDSHAKE { if std.sys.Net.recv_upto(fd, mut input, 4096)? == 0 { return 0 } }
         input.consume(bloodorrent.wire.HANDSHAKE)
         let out = std.bytes.Bytes.new()
-        bloodorrent.wire.push_handshake(mut out, t.info_hash, b"-XX0000-rubbishpeer!")
+        bloodorrent.wire.push_handshake(mut out, t.info_hash, b"-XX0000-rubbishpeer!", false)
         let bits: Vec<u8> = Vec.filled((pieces + 7) / 8, 0)
         for i in 0..pieces { bloodorrent.pieces.set_bit(mut bits, i) }
         bloodorrent.wire.push_bitfield(mut out, bits)
@@ -183,7 +191,7 @@ priv fn send_rubbish(t: bloodorrent.metainfo.Torrent, port: u16, pieces: u64) ->
 }
 
 test "rubbish from a peer is never kept, and the peer is dropped" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bloodorrent.sys.DiskSys, bloodorrent.sys.WinDiskSys, bloodorrent.lan.Winsock, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (a, b) = (tmp.join("a")?, tmp.join("b")?)
@@ -233,7 +241,7 @@ priv fn track(port: u16, peer: u16, done: std.sync.Atomic<u64>) -> u64 needs { s
 }
 
 test "a UDP tracker gives peers, even if a datagram is lost" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bloodorrent.sys.DiskSys, bloodorrent.sys.WinDiskSys, bloodorrent.lan.Winsock, http.Client.Stub(.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (a, b) = (tmp.join("a")?, tmp.join("b")?)

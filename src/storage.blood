@@ -19,7 +19,9 @@ pub fn open(dir: str, parts: str, info: bloodorrent.metainfo.Info, wanted: Vec<b
         let path = std.path.join(dir, info.files[i].path)
         let len = info.files[i].len
         let part = "$parts.part${i + 1}"
-        if wanted[i] {
+        if info.files[i].pad {
+            s.fds.push(PADDING)
+        } else if wanted[i] {
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
             let raw = open_file(path, len)?
             s.fds.push(raw)
@@ -38,6 +40,23 @@ pub fn open(dir: str, parts: str, info: bloodorrent.metainfo.Info, wanted: Vec<b
     s
 }
 
+/// A wanted file that's already there with another size, if there's one. An empty one can be used.
+pub fn stranger(dir: str, info: bloodorrent.metainfo.Info, wanted: Vec<bool>) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..info.files.len() {
+        if info.files[i].pad || !wanted[i] { continue }
+        let path = std.path.join(dir, info.files[i].path)
+        let len = (std.sys.Fs.lstat(path) ?? continue).len
+        if len != 0 && len != info.files[i].len { return .Some(path) }
+    }
+    .None
+}
+
+/// Whether file `i` has something on disk: itself, or its part of a shared piece.
+pub fn is_there(dir: str, parts: str, info: bloodorrent.metainfo.Info, i: u64) -> bool needs { std.sys.Fs } {
+    if info.files[i].pad { return false }
+    (std.sys.Fs.exists(std.path.join(dir, info.files[i].path)) ?? true) || (std.sys.Fs.exists("$parts.part${i + 1}") ?? true)
+}
+
 /// Saves an info dictionary, unless it's already there.
 pub fn keep_info(path: str, info: bloodorrent.metainfo.Info) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(path)? { return }
@@ -45,8 +64,15 @@ pub fn keep_info(path: str, info: bloodorrent.metainfo.Info) needs { std.sys.Fs 
     std.sys.Fs.write_atomic(path, info.raw)?
 }
 
+/// Saves the piece hashes of a v2 torrent, which aren't in its info dictionary.
+pub fn keep_layers(path: str, info: bloodorrent.metainfo.Info) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if info.v2 { std.sys.Fs.write_atomic(path, info.layers())? }
+}
+
 /// Stands for a file that isn't wanted or needed.
 const CLOSED: i32 = -1
+/// Stands for padding, which isn't on disk.
+const PADDING: i32 = -2
 
 priv fn is_file_of(path: str, len: u64) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.lstat(path)?.len == len } catch { std.sys.IoError { .. } => false }
@@ -62,7 +88,7 @@ priv fn open_file(path: str, len: u64) -> i32 needs { std.sys.Fs } fails { std.s
 }
 
 priv fn close_raw(raw: i32) needs { std.sys.Fs } {
-    if raw == CLOSED { return }
+    if raw < 0 { return }
     let fd = std.os.from_raw(raw)
     std.sys.Fs.close_quiet(move fd)
 }
@@ -86,7 +112,7 @@ pub fn close_all(mut s: Store) needs { std.sys.Fs } {
 struct Part { fd: i32, offset: u64, len: u64 }
 
 /// A piece to check and save. It carries all that takes, so any thread can do it.
-pub struct Job { piece: u64, data: std.bytes.Bytes, hash: [u8; 20], parts: Vec<Part> }
+pub struct Job { piece: u64, data: std.bytes.Bytes, check: bloodorrent.metainfo.Check, parts: Vec<Part> }
 
 /// How a job ended. The data comes back so that its memory can be used again.
 pub struct Checked { piece: u64, data: std.bytes.Bytes, good: bool, trouble: Option<std.sys.IoError> }
@@ -95,7 +121,7 @@ pub fn job(s: Store, info: bloodorrent.metainfo.Info, piece: u64, move data: std
     let parts: Vec<Part> = []
     let at = piece * info.piece_len
     let done: u64 = 0
-    let i = file_at(info, at)
+    let i = info.file_at(at)
     while done < data.len() {
         let offset = at + done - info.files[i].start
         let len = std.num.min(info.files[i].len - offset, data.len() - done)
@@ -103,12 +129,12 @@ pub fn job(s: Store, info: bloodorrent.metainfo.Info, piece: u64, move data: std
         done += len
         i += 1
     }
-    Job { piece, data, hash: bloodorrent.metainfo.hash_at(info.hashes, piece * 20), parts }
+    Job { piece, data, check: info.check(piece), parts }
 }
 
 /// Saves the piece if its hash is right.
 pub fn Job.run(move j: Job) -> Checked needs { std.sys.Fs } {
-    let good = bloodorrent.wire.same(std.crypto.sha1(j.data), j.hash)
+    let good = j.check.fits(j.data)
     let trouble: Option<std.sys.IoError> = .None
     if good {
         try { save(j.parts, j.data)? } catch { e => trouble = .Some(e) }
@@ -119,6 +145,7 @@ pub fn Job.run(move j: Job) -> Checked needs { std.sys.Fs } {
 priv fn save(parts: Vec<Part>, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let done: u64 = 0
     for p in parts {
+        if p.fd == PADDING { done += p.len; continue }
         let fd = std.os.from_raw(p.fd)
         defer release(move fd)
         let _ = std.sys.Fs.write_at(fd, p.offset, data[done..done + p.len])?
@@ -138,12 +165,14 @@ pub fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Checked>, wak
 /// Appends `len` bytes from offset `at` of the torrent to `into`.
 pub fn read(s: Store, info: bloodorrent.metainfo.Info, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let done: u64 = 0
-    let i = file_at(info, at)
+    let i = info.file_at(at)
     while done < len {
         let f = info.files[i]
         let offset = at + done - f.start
         let n = std.num.min(f.len - offset, len - done)
-        if n > 0 {
+        if f.pad {
+            into.resize(into.len() + n, 0)
+        } else if n > 0 {
             if s.fds[i] == CLOSED { fail std.sys.io(.NotFound, f.path) }
             let fd = std.os.from_raw(s.fds[i])
             defer release(move fd)
@@ -154,17 +183,6 @@ pub fn read(s: Store, info: bloodorrent.metainfo.Info, at: u64, len: u64, mut in
     }
 }
 
-/// The file holding offset `at`: the last one that starts at or before it.
-priv fn file_at(info: bloodorrent.metainfo.Info, at: u64) -> u64 {
-    let low: u64 = 0
-    let high = info.files.len()
-    while high - low > 1 {
-        let mid = (low + high) / 2
-        if info.files[mid].start <= at { low = mid } else { high = mid }
-    }
-    low
-}
-
 /// What's on disk for a piece.
 pub enum Found { Right, Wrong, Trouble(std.sys.IoError) }
 
@@ -172,7 +190,7 @@ pub fn check_piece(s: Store, info: bloodorrent.metainfo.Info, piece: u64) -> Fou
     try {
         let data = std.bytes.Bytes.with_capacity(info.size_of(piece))
         read(s, info, piece * info.piece_len, info.size_of(piece), mut data)?
-        if bloodorrent.wire.same(std.crypto.sha1(data), info.hashes.view_of()[piece * 20..piece * 20 + 20]) { .Right } else { .Wrong }
+        if info.check(piece).fits(data) { .Right } else { .Wrong }
     } catch {
         std.sys.IoError { kind, .. } if kind is .NotFound => .Wrong
         e => .Trouble(e)

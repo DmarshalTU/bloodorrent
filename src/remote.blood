@@ -1,0 +1,596 @@
+/// Remote control for an engine that runs in the background: a small HTTP server for the browser
+/// page and other viewers, and the client that the full-screen view uses.
+///
+/// One thread serves everyone and never waits for a single client. Nothing is trusted before the
+/// token has been seen: until then a client gets little memory and little time.
+namespace bloodorrent.remote
+
+/// Why an engine elsewhere didn't answer.
+@derive(Eq, Show)
+pub struct Unreachable { why: str }
+
+const SECOND: u64 = 1_000_000_000
+pub const MAX_TORRENT: u64 = 10_485_760
+/// A torrent's bytes in base64, and room for the rest.
+const MAX_COMMAND: u64 = 14_700_000
+/// An update can list a great many files.
+const MAX_UPDATE: u64 = 268_435_456
+const READ_AT_ONCE: u64 = 65_536
+/// Buffers that grew beyond this aren't kept for the next request.
+const KEEP_BUFFER: u64 = 65_536
+
+const MAX_CLIENTS: u64 = 256
+/// From one address, so that it can't take every place.
+const MAX_CLIENTS_EACH: u64 = 128
+/// To send a request's head, or the next one. The page asks at least every 10 seconds.
+const HEAD_TIME: u64 = 30 * SECOND
+const BODY_TIME: u64 = 120 * SECOND
+const SEND_TIME: u64 = 30 * SECOND
+/// To read a refusal, before the connection is closed on data that nobody read.
+const LEAVE_TIME: u64 = 2 * SECOND
+
+/// Wrong tokens that an address can send before it has to wait.
+const FREE_GUESSES: u64 = 5
+const MAX_PENALTY: u64 = 60
+const FORGET_GUESSES: u64 = 600 * SECOND
+const MAX_GUESSERS: u64 = 256
+
+const LISTENER: u64 = 0
+
+const HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n"
+const NO_CONTENT_POLICY: str = "default-src 'none'; frame-ancestors 'none'"
+
+pub bundle Access = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks }
+
+enum Route {
+    Page
+    State(Option<u64>)
+    Command
+    Torrent { dir: str }
+}
+
+/// A request whose head has been let in. Its body is `inbox[start..end]`.
+struct Request { route: Route, start: u64, end: u64, keep: bool }
+
+struct Refusal { status: u16, why: str }
+
+@derive(Copy, Eq)
+enum Stage {
+    Reading
+    Writing { keep: bool }
+    /// Everything is sent; waits for the client to hang up.
+    Leaving
+    Gone
+}
+
+struct Client {
+    id: u64
+    fd: i32
+    /// Its IPv4 address. All others are 0, and count as one.
+    addr: u32
+    stage: Stage
+    /// When its time for this stage is up.
+    until: u64
+    /// It has sent the token.
+    known: bool
+    inbox: std.bytes.Bytes
+    /// How far the head has been looked at.
+    scanned: u64
+    request: Option<Request>
+    outbox: std.bytes.Bytes
+    sent: u64
+    watching_write: bool
+}
+
+/// An address that sent wrong tokens.
+struct Guesser { addr: u32, wrong: u64, last: u64, until: u64 }
+
+struct Server {
+    token: str
+    /// Only this machine can connect, so only its own names are allowed as `Host`.
+    local: bool
+    page_policy: str
+    clients: Vec<Client>
+    guessers: Vec<Guesser>
+    next_id: u64
+}
+
+/// A token that can't be guessed.
+pub fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(16)?) }
+
+/// Listens at `at`. Port 0 picks a free one; `std.sys.Net.local_port` tells which.
+pub fn listen(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(at, std.sys.ListenOptions {})?
+}
+
+/// Serves the page and the API on `listener` until the task's scope is cancelled. `at` is the
+/// address it listens at. `update` is asked for the engine's state, with the details of one
+/// torrent if given. It's called on this thread and holds up every client, so it should be quick.
+pub fn serve(listener: std.os.Fd, at: std.sys.SocketAddr, token: str, commands: std.sync.Channel<bloodorrent.api.Command>, update: Option<u64> -> bloodorrent.api.Update) needs { Access } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, .of(.Readable))?
+    let s = Server { token: token.clone(), local: is_local(at), page_policy: page_policy(), clients: [], guessers: [], next_id: LISTENER + 1 }
+    defer close_all(mut s)
+    let ready: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, s.patience(std.sys.Clock.now()))?
+        let now = std.sys.Clock.now()
+        for ev in ready {
+            if ev.token.raw == LISTENER { accept_all(mut s, mut poll, listener, now); continue }
+            let .Some(i) = s.clients.find_index({ c => c.id == ev.token.raw }) else { continue }
+            if s.clients[i].stage is .Writing { .. } { flush(mut s.clients[i], now) } else { read(mut s.clients[i]) }
+            answer_all(mut s, i, commands, update, now)
+            watch(mut s.clients[i], mut poll)
+        }
+        sweep(mut s, mut poll, now)
+    }
+}
+
+priv fn is_local(a: std.sys.SocketAddr) -> bool {
+    let text = a.text()
+    text.starts_with("127.") || text.starts_with("[::1]:")
+}
+
+/// How long to wait for something to happen before someone's time is up.
+priv fn Server.patience(s: Server, now: u64) -> Option<u64> {
+    let first = std.u64.MAX
+    for c in s.clients { first = std.num.min(first, c.until) }
+    if first == std.u64.MAX { .None } else { .Some(std.u64.saturating_sub(first, now)) }
+}
+
+priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd, now: u64) needs { Access } {
+    loop {
+        let (raw, addr) = try {
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            let addr = std.os.peer_addr(fd) ?? 0
+            (std.os.into_raw(move fd), addr)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                // Out of descriptors, say. Asking again at once would keep the processor busy.
+                if !(kind is .WouldBlock) { let _ = try std.tasks.sleep(std.time.millis(100)) }
+                return
+            }
+        }
+        let from_there: u64 = 0
+        for c in s.clients { if c.addr == addr { from_there += 1 } }
+        let crowded = from_there >= MAX_CLIENTS_EACH
+        if (crowded || s.clients.len() >= MAX_CLIENTS) && !make_room(mut s, mut poll, if crowded { .Some(addr) } else { .None }) { close_fd(raw); continue }
+        let id = s.next_id
+        let ok = try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: id }, .of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { close_fd(raw); continue }
+        s.next_id += 1
+        s.clients.push(Client {
+            id, fd: raw, addr, stage: .Reading, until: now + HEAD_TIME, known: false,
+            inbox: std.bytes.Bytes.new(), scanned: 0, request: .None, outbox: std.bytes.Bytes.new(), sent: 0, watching_write: false,
+        })
+    }
+}
+
+/// Drops the client that has been here longest without showing the token, of those at `addr` if given.
+priv fn make_room(mut s: Server, mut poll: std.sys.Poller, addr: Option<u32>) -> bool needs { Access } {
+    let .Some(i) = s.clients.find_index({ c => !c.known && c.addr == (addr ?? c.addr) }) else { return false }
+    drop_client(mut s, mut poll, i)
+    true
+}
+
+priv fn drop_client(mut s: Server, mut poll: std.sys.Poller, i: u64) needs { Access } {
+    std.sys.Poll.deregister(mut poll, s.clients[i].fd) ?? ()
+    close_fd(s.clients[i].fd)
+    // In order, for `make_room`.
+    let _ = try s.clients.remove(i)
+}
+
+priv fn sweep(mut s: Server, mut poll: std.sys.Poller, now: u64) needs { Access } {
+    let i = s.clients.len()
+    while i > 0 {
+        i -= 1
+        if s.clients[i].stage == .Gone || s.clients[i].until <= now { drop_client(mut s, mut poll, i) }
+    }
+}
+
+priv fn close_all(mut s: Server) needs { std.sys.Net } {
+    for c in s.clients { close_fd(c.fd) }
+    s.clients.clear()
+}
+
+priv fn close_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reads what has come in, once.
+priv fn read(mut c: Client) needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.fd)
+    let ended = try { std.sys.Net.recv_upto(fd, mut c.inbox, READ_AT_ONCE)? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock) }
+    let _ = std.os.into_raw(move fd)
+    if ended { c.stage = .Gone }
+    if c.stage == .Leaving { c.inbox.clear() }
+}
+
+/// Sends as much as the client takes now.
+priv fn flush(mut c: Client, now: u64) needs { std.sys.Net } {
+    let .Writing { keep } = c.stage else { return }
+    let fd = std.os.from_raw(c.fd)
+    let ok = try {
+        while c.sent < c.outbox.len() { c.sent += std.sys.Net.send_from(fd, c.outbox, c.sent)? }
+        // Only our side is closed. If data were left unread, closing both could take back the answer.
+        if !keep { std.sys.Net.shutdown_write(fd)? }
+        true
+    } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+    let _ = std.os.into_raw(move fd)
+    if !ok { c.stage = .Gone; return }
+    if c.sent < c.outbox.len() { return }
+    c.sent = 0
+    empty(mut c.outbox)
+    if keep {
+        c.stage = .Reading
+        c.until = now + HEAD_TIME
+    } else {
+        c.inbox.clear()
+        c.stage = .Leaving
+        c.until = now + LEAVE_TIME
+    }
+}
+
+priv fn empty(mut b: std.bytes.Bytes) {
+    if b.cap() > KEEP_BUFFER { b = std.bytes.Bytes.new() } else { b.clear() }
+}
+
+/// Waits for room to send, or for something to read.
+priv fn watch(mut c: Client, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let writing = c.stage is .Writing { .. }
+    if writing == c.watching_write || c.stage == .Gone { return }
+    c.watching_write = writing
+    try { std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: c.id }, .of(if writing { .Writable } else { .Readable }))? } catch {
+        std.sys.IoError { .. } => { c.stage = .Gone }
+    }
+}
+
+/// Answers the requests that have arrived whole.
+priv fn answer_all(mut s: Server, i: u64, commands: std.sync.Channel<bloodorrent.api.Command>, update: Option<u64> -> bloodorrent.api.Update, now: u64) needs { std.sys.Net } {
+    while s.clients[i].stage == .Reading {
+        if s.clients[i].request is .None {
+            let c = std.mem.replace(mut s.clients[i].inbox, std.bytes.Bytes.new())
+            let step = http.next_head(c, mut s.clients[i].scanned)
+            let refusal: Option<Refusal> = .None
+            let more = false
+            match step {
+                .More => { more = true }
+                .Refused { status, .. } => { refusal = .Some(Refusal { status, why: http.reason(status) }) }
+                .Whole { head, end } => {
+                    try {
+                        let r = admit(mut s, s.clients[i].addr, c, head, end, now)?
+                        s.clients[i].known = s.clients[i].known || !(r.route is .Page)
+                        if r.end > c.len() { s.clients[i].until = now + BODY_TIME }
+                        s.clients[i].request = .Some(r)
+                    } catch { r => { refusal = .Some(r) } }
+                }
+            }
+            s.clients[i].inbox = c
+            if refusal is .Some(r) { refuse(mut s.clients[i], r, s.wait_for(s.clients[i].addr, now), now) }
+            if more { return }
+        } else {
+            let whole = if s.clients[i].request is .Some(r) { r.end <= s.clients[i].inbox.len() } else { false }
+            if !whole { return }
+            let .Some(r) = std.mem.take(mut s.clients[i].request) else { return }
+            answer(mut s.clients[i], r, s.page_policy, commands, update, now)
+        }
+        flush(mut s.clients[i], now)
+    }
+}
+
+/// Decides from its head whether a request is let in, before any of its body is kept.
+priv fn admit(mut s: Server, addr: u32, d: [u8], head: http.RequestHead, end: u64, now: u64) -> Request fails { Refusal } {
+    // A website can point its own name at this machine to get past the browser's rules.
+    // The name it uses gives it away.
+    if s.local && !is_own_name(field(d, head, "Host")) { fail Refusal { status: 421, why: "Open this page as http://localhost, or by its IP address" } }
+    let target = field_text(d, head.target)
+    let path = target[..head.path_len.to_u64()]
+    if path == "/" {
+        if !(head.method is .Get) || head.chunked || head.content_length > 0 { fail Refusal { status: 405, why: "Only GET works here" } }
+        return Request { route: .Page, start: end, end, keep: head.keep_alive }
+    }
+    if !path.starts_with("/api/") { fail Refusal { status: 404, why: "There's nothing here" } }
+    s.check_token(addr, field(d, head, "Authorization"), now)?
+    let (route, get, most): (Route, bool, u64) = match path {
+        "/api/state" => {
+            let id: Option<u64> = if parameter(target, "id")? is .Some(text) { .Some(std.num.parse_u64(text) ?? fail Refusal { status: 400, why: "Bad id" }) } else { .None }
+            (.State(id), true, 0)
+        }
+        "/api/command" => (.Command, false, MAX_COMMAND)
+        "/api/torrent" => (.Torrent { dir: parameter(target, "dir")? ?? "" }, false, MAX_TORRENT)
+        _ => fail Refusal { status: 404, why: "There's nothing here" }
+    }
+    let right = if get { head.method is .Get } else { head.method is .Post }
+    if !right { fail Refusal { status: 405, why: if get { "Only GET works here" } else { "Only POST works here" } } }
+    // Browsers always tell the length.
+    if head.chunked { fail Refusal { status: 411, why: "The length is missing" } }
+    if head.content_length > most { fail Refusal { status: 413, why: "That's too large" } }
+    Request { route, start: end, end: end + head.content_length, keep: head.keep_alive }
+}
+
+priv fn field(d: [u8], head: http.RequestHead, name: str) -> str {
+    let span = http.header(d, head, name) ?? return ""
+    field_text(d, span)
+}
+
+priv fn field_text(d: [u8], span: std.bytes.Span) -> str {
+    http.text(d, span.off.to_u64(), span.off.to_u64() + span.len.to_u64()) ?? ""
+}
+
+/// Whether `host` is this machine's name for itself. The port can be another one, as with a tunnel.
+priv fn is_own_name(host: str) -> bool {
+    let end = if host.starts_with("[") { (host.find("]") ?? 0) + 1 } else { host.find(":") ?? host.len() }
+    let name = host[..end]
+    name == "127.0.0.1" || name == "[::1]" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// The decoded value of `name` in the target's query.
+priv fn parameter(target: str, name: str) -> Option<str> fails { Refusal } {
+    let at = target.find("?") ?? return .None
+    let start = "$name="
+    let query = target[at + 1..].clone()
+    for part in query.split("&") {
+        if !part.starts_with(start) { continue }
+        let value = ""
+        std.enc.push_percent_decode_form(mut value, part[start.len()..]) ?? fail Refusal { status: 400, why: "Bad address" }
+        return .Some(value)
+    }
+    .None
+}
+
+/// Each wrong token beyond the first few doubles the wait before that address is listened to again.
+priv fn Server.check_token(mut s: Server, addr: u32, sent: str, now: u64) fails { Refusal } {
+    if s.wait_for(addr, now) > 0 { fail Refusal { status: 429, why: "Too many wrong tokens. Try again in a while" } }
+    // Not a guess, so it doesn't count: websites can make a browser send this much.
+    let start: [u8] = sent
+    let named = start.len() >= 7 && start[6] == ' '
+    if !named || !sent[..7].eq_ignore_ascii_case("Bearer ") { fail Refusal { status: 401, why: "The token is missing" } }
+    let place = s.guessers.find_index({ g => g.addr == addr })
+    if std.crypto.ct_eq(sent[7..], s.token) && !s.token.is_empty() {
+        if place is .Some(i) { let _ = try s.guessers.swap_remove(i) }
+        return
+    }
+    let i = place ?? {
+        if s.guessers.len() >= MAX_GUESSERS {
+            let oldest: u64 = 0
+            for i in 0..s.guessers.len() { if s.guessers[i].last < s.guessers[oldest].last { oldest = i } }
+            let _ = try s.guessers.swap_remove(oldest)
+        }
+        s.guessers.push(Guesser { addr, wrong: 0, last: now, until: 0 })
+        s.guessers.len() - 1
+    }
+    if now - s.guessers[i].last > FORGET_GUESSES { s.guessers[i].wrong = 0 }
+    s.guessers[i].wrong += 1
+    s.guessers[i].last = now
+    let wrong = s.guessers[i].wrong
+    if wrong >= FREE_GUESSES { s.guessers[i].until = now + std.num.min(1 << std.num.min(wrong - FREE_GUESSES, 10), MAX_PENALTY) * SECOND }
+    fail Refusal { status: 401, why: "The token is wrong" }
+}
+
+/// Seconds until an address is listened to again.
+priv fn Server.wait_for(s: Server, addr: u32, now: u64) -> u64 {
+    for g in s.guessers { if g.addr == addr { return (std.u64.saturating_sub(g.until, now) + SECOND - 1) / SECOND } }
+    0
+}
+
+priv fn answer(mut c: Client, r: Request, page_policy: str, commands: std.sync.Channel<bloodorrent.api.Command>, update: Option<u64> -> bloodorrent.api.Update, now: u64) {
+    let refusal: Option<Refusal> = .None
+    match r.route {
+        .Page => reply(mut c, 200, "text/html; charset=utf-8", page_policy, "", bloodorrent.page.PAGE, r.keep, now)
+        .State(id) => reply(mut c, 200, "application/json", NO_CONTENT_POLICY, "", std.json.encode(update(id)), r.keep, now)
+        .Command | .Torrent { .. } => {
+            try {
+                take_command(r, c.inbox.view_range(r.start, r.end), commands)?
+                reply(mut c, 204, "", NO_CONTENT_POLICY, "", "", r.keep, now)
+            } catch { e => { refusal = .Some(e) } }
+        }
+    }
+    c.inbox.consume(r.end)
+    c.scanned = 0
+    if c.inbox.is_empty() { empty(mut c.inbox) }
+    if refusal is .Some(e) { refuse(mut c, e, 0, now) }
+}
+
+priv fn take_command(r: Request, body: [u8], commands: std.sync.Channel<bloodorrent.api.Command>) fails { Refusal } {
+    let command: bloodorrent.api.Command = if r.route is .Torrent { dir } {
+        if body.is_empty() || body[0] != 'd' { fail Refusal { status: 400, why: "That isn't a .torrent file" } }
+        .AddFile { data: std.enc.base64_str(body, .Standard), dir: dir.clone() }
+    } else {
+        std.json.decode_bytes<bloodorrent.api.Command>(body) ?? fail Refusal { status: 400, why: "That isn't a command" }
+    }
+    if commands.try_send(command).is_err() { fail Refusal { status: 503, why: "The engine is busy or has stopped" } }
+}
+
+priv fn refuse(mut c: Client, r: Refusal, wait: u64, now: u64) {
+    let more = if r.status == 401 { "WWW-Authenticate: Bearer\r\n" } else if r.status == 429 { "Retry-After: $wait\r\n" } else { "" }
+    reply(mut c, r.status, "text/plain; charset=utf-8", NO_CONTENT_POLICY, more, r.why, false, now)
+}
+
+priv fn reply(mut c: Client, status: u16, kind: str, policy: str, more: str, body: str, keep: bool, now: u64) {
+    c.outbox.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    c.outbox.push_str(HEADERS)
+    c.outbox.push_str("Content-Security-Policy: $policy\r\n")
+    c.outbox.push_str(more)
+    if !keep { c.outbox.push_str("Connection: close\r\n") }
+    if status != 204 { c.outbox.push_str("Content-Type: $kind\r\nContent-Length: ${body.len()}\r\n") }
+    c.outbox.push_str("\r\n")
+    c.outbox.push_str(body)
+    c.stage = .Writing { keep }
+    c.until = now + SEND_TIME
+}
+
+/// Lets the page run its own script and style, known by their hashes, and nothing else.
+priv fn page_policy() -> str {
+    let script = hash_between(bloodorrent.page.PAGE, "<script>", "</script>")
+    let style = hash_between(bloodorrent.page.PAGE, "<style>", "</style>")
+    "default-src 'none'; script-src '$script'; style-src '$style'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+
+priv fn hash_between(text: str, open: str, close: str) -> str {
+    let start = (text.find(open) ?? 0) + open.len()
+    let end = text.find_from(close, start) ?? text.len()
+    "sha256-${std.enc.base64_str(std.crypto.sha256(text[start..end]), .Standard)}"
+}
+
+/// Asks the engine at `address`, such as `localhost:6880`, for its state, with the details of
+/// torrent `id` if given.
+pub fn fetch(address: str, token: str, id: Option<u64>) -> bloodorrent.api.Update needs { http.Client } fails { Unreachable } {
+    let query = if id is .Some(n) { "?id=$n" } else { "" }
+    let body = exchange(http.ClientRequest.get("http://$address/api/state$query"), token)?
+    std.json.decode_bytes<bloodorrent.api.Update>(body) ?? fail Unreachable { why: "$address answered, but not as this version of bloodorrent does" }
+}
+
+/// Hands a command to the engine at `address`.
+pub fn send(address: str, token: str, command: bloodorrent.api.Command) needs { http.Client } fails { Unreachable } {
+    let _ = exchange(http.ClientRequest.post("http://$address/api/command").with_json(command), token)?
+}
+
+priv fn exchange(move request: http.ClientRequest, token: str) -> Vec<u8> needs { http.Client } fails { Unreachable } {
+    let timeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, total_ms: 20_000, idle_ms: 5_000 }
+    try {
+        let r = http.Client.execute(request.with_bearer(token)?.with_timeout(timeout).with_max_response_bytes(MAX_UPDATE))?
+        if !r.is_ok() { fail Unreachable { why: std.text.from_utf8_lossy(r.bytes()) } }
+        r.bytes().to_vec()
+    } catch {
+        Unreachable { why } => fail Unreachable { why }
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail Unreachable { why: "the token is wrong" }
+        http.ClientError.Request { kind, .. } => fail Unreachable {
+            why: match kind { .Timeout { .. } => "no answer", .Dns { .. } => "can't find the host", .InvalidUrl { .. } => "bad address", _ => "can't connect" }
+        }
+        http.ClientError.Response { .. } => fail Unreachable { why: "broken answer" }
+    }
+}
+
+const HERE: str = "Host: localhost\r\nAuthorization: Bearer right\r\n"
+
+/// Runs `check` with the port of a server whose state has as many peers as the id asked for, and `commands`.
+@inline
+priv fn with_server(commands: std.sync.Channel<bloodorrent.api.Command>, check: u16 -> () fails E) needs { Access } fails { std.sys.IoError, E } {
+    let at = std.sys.SocketAddr.localhost(0)
+    let listener = listen(at)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let job = fork { try serve(listener, at, "right", commands, { id => sample(id) }) }
+        defer { let _ = std.tasks.Task.join_ok(move job) }
+        defer std.tasks.scope_token().cancel()
+        check(port)?
+    }
+}
+
+priv fn sample(id: Option<u64>) -> bloodorrent.api.Update {
+    let details: Option<bloodorrent.api.Details> = if id is .Some(n) { .Some(.{ id: n, magnet: "", peers: [], sources: [], files: [], down_history: [], up_history: [] }) } else { .None }
+    .{ version: "", torrents: [], down_limit: 0, up_limit: 0, dir: "/d", free: 0, message: "", message_id: 0, details }
+}
+
+priv fn start(port: u16, text: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, text)?
+    fd
+}
+
+/// Everything the server sends until it hangs up.
+priv fn finish(move fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+    std.text.from_utf8_lossy(got)
+}
+
+/// The status of the answer to a request.
+priv fn status_of(port: u16, line: str, headers: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let answer = finish(start(port, "$line HTTP/1.1\r\nConnection: close\r\n$headers\r\n$body")?)?
+    if answer.len() < 12 { "" } else { answer[9..12].clone() }
+}
+
+test "only those with the token and the right name get in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let commands: std.sync.Channel<bloodorrent.api.Command> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        with_server(commands, { port =>
+            assert status_of(port, "GET /", "Host: 127.0.0.1:$port\r\n", "")? == "200"
+            assert status_of(port, "GET /", "Host: evil.example\r\n", "")? == "421"
+            assert status_of(port, "GET /api/state", HERE, "")? == "200"
+            assert status_of(port, "GET /api/state", "Host: localhost\r\n", "")? == "401"
+            assert status_of(port, "GET /api/state", "Host: localhost\r\nAuthorization: Bearer righ\r\n", "")? == "401"
+            assert status_of(port, "GET /api/state", "Host: evil.example\r\nAuthorization: Bearer right\r\n", "")? == "421"
+            assert status_of(port, "GET /api/state?id=x", HERE, "")? == "400"
+            assert status_of(port, "GET /api/command", HERE, "")? == "405"
+            assert status_of(port, "GET /etc/passwd", HERE, "")? == "404"
+            assert status_of(port, "GET nonsense", HERE, "")? == "400"
+        })?
+        assert commands.try_recv().is_err()
+    }
+}
+
+test "commands and torrents arrive, and bad ones don't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let commands: std.sync.Channel<bloodorrent.api.Command> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        with_server(commands, { port =>
+            assert status_of(port, "POST /api/command", "${HERE}Content-Length: 5\r\n", "{\"Pau")? == "400"
+            assert status_of(port, "POST /api/torrent", "${HERE}Content-Length: 5\r\n", "<html")? == "400"
+            // Refused on its word, before the body is sent.
+            assert status_of(port, "POST /api/torrent", "${HERE}Content-Length: ${MAX_TORRENT + 1}\r\n", "")? == "413"
+            assert status_of(port, "POST /api/command", "${HERE}Content-Length: 18446744073709551615\r\n", "")? == "413"
+            assert status_of(port, "POST /api/torrent?dir=%2Fa+b%26c", "${HERE}Content-Length: 2\r\n", "de")? == "204"
+            // Two at once on one connection, both answered.
+            let two = "POST /api/command HTTP/1.1\r\n${HERE}Content-Length: 22\r\n\r\n{\"Recheck\":{\"id\": 77}}"
+            let answers = finish(start(port, "${two}GET /api/state?id=5 HTTP/1.1\r\nConnection: close\r\n$HERE\r\n")?)?
+            assert answers.starts_with("HTTP/1.1 204 ") && answers.contains("\"details\":{\"id\":5,")
+        })?
+        assert commands.recv_timeout(0) is .Ok(a) && a == .AddFile { data: "ZGU=", dir: "/a b&c" }
+        assert commands.recv_timeout(0) is .Ok(b) && b == .Recheck { id: 77 }
+        assert commands.try_recv().is_err()
+    }
+}
+
+test "a hundred clients at once are answered while others dawdle" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let commands: std.sync.Channel<bloodorrent.api.Command> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        with_server(commands, { port =>
+            let slow: Vec<i32> = []
+            for _ in 0..MAX_CLIENTS_EACH + 20 { slow.push(std.os.into_raw(start(port, "GET /api/state HTTP/1.1\r\nHost: loc")?)) }
+            let asking: Vec<i32> = []
+            for i in 0..100 { asking.push(std.os.into_raw(start(port, "GET /api/state?id=$i HTTP/1.1\r\nConnection: close\r\n$HERE\r\n")?)) }
+            let answers: Vec<str> = []
+            for raw in asking { answers.push(finish(std.os.from_raw(raw))?) }
+            for i in 0..100 { assert answers[i].contains("\"details\":{\"id\":$i,") }
+            for raw in slow { close_fd(raw) }
+        })?
+    }
+}
+
+test "each wrong token after the first few costs more time, for that address only" {
+    let s = Server { token: "right", local: true, page_policy: "", clients: [], guessers: [], next_id: 1 }
+    let now = 1000 * SECOND
+    for _ in 0..FREE_GUESSES { assert s.wait_for(1, now) == 0 && (try s.check_token(1, "Bearer wrong", now)).is_err() }
+    assert s.wait_for(1, now) == 1 && s.wait_for(2, now) == 0
+    // Even the right one has to wait, or guessing would go on at full speed.
+    assert (try s.check_token(1, "Bearer right", now)).is_err() && (try s.check_token(2, "Bearer right", now)).is_ok()
+    for _ in 0..80 { now += MAX_PENALTY * SECOND; assert (try s.check_token(1, "Bearer wrong", now)).is_err() }
+    assert s.wait_for(1, now) == MAX_PENALTY
+    now += MAX_PENALTY * SECOND
+    assert (try s.check_token(1, "bearer right", now)).is_ok() && s.guessers.is_empty()
+    for a in 0..1000 { let _ = try s.check_token(a.to_u32(), "Bearer wrong", now + a) }
+    assert s.guessers.len() == MAX_GUESSERS && s.guessers.find_index({ g => g.addr == 999 }) is .Some(_)
+}
+
+test "the full-screen view's client talks to the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let commands: std.sync.Channel<bloodorrent.api.Command> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move commands)
+        with_server(commands, { port =>
+            let got = try fetch("localhost:$port", "right", .Some(9))
+            assert got == .Ok(sample(.Some(9)))
+            assert (try send("127.0.0.1:$port", "right", .Stop)).is_ok()
+            assert (try fetch("127.0.0.1:$port", "wrong", .None)) == .Err(Unreachable { why: "The token is wrong" })
+        })?
+        assert commands.recv_timeout(0) is .Ok(c) && c == .Stop
+    }
+}

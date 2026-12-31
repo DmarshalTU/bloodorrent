@@ -1,0 +1,116 @@
+/// The engine in the background: starting it, finding it, and being it.
+namespace bloodorrent.background
+
+/// How to reach the engine that runs in the background.
+@derive(std.Json, Eq, Show)
+pub struct Place { address: str, token: str, pid: u64 }
+
+pub struct Failed { why: str }
+
+const SECOND: u64 = 1_000_000_000
+const START_TIMEOUT: u64 = 20 * SECOND
+/// If the usual port is taken, one of those before it will do. The ones after it are for torrents.
+const PORTS_TO_TRY: u16 = 20
+
+pub bundle Access = { bloodorrent.engine.Access, bloodorrent.remote.Access, std.sys.Signals, std.sys.Random }
+
+/// A folder that only the user can look into, as the token in it opens the engine.
+priv fn secrets(folder: str) -> str { std.path.join(folder, "remote") }
+
+/// Finds the engine, if it runs.
+pub fn find(folder: str) -> Option<Place> needs { std.sys.Fs, http.Client } {
+    let text = std.sys.Fs.read_text(std.path.join(secrets(folder), "engine.json")) ?? return .None
+    let place = std.json.decode<Place>(text) ?? return .None
+    if (try bloodorrent.remote.fetch(place.address, place.token, .None)).is_ok() { .Some(place) } else { .None }
+}
+
+/// Where a browser finds the engine. The part after `#` never leaves the browser.
+pub fn Place.link(p: Place) -> str { "http://${p.address}/#${p.token}" }
+
+/// Starts an engine that stays when this program ends. `options` are for its command line.
+pub fn start(folder: str, options: Vec<str>) -> Place needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Failed, std.sys.IoError } {
+    let log = std.path.join(folder, "engine.log")
+    let _ = try std.sys.Fs.remove(log)
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["--engine"]
+    cmd.args.append_cloned(options)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true, detached: true })?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = move e
+            std.sys.IoChild.abort(move child)
+            fail error
+        }
+    }
+    let deadline = std.sys.Clock.now() + START_TIMEOUT
+    while std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if find(folder) is .Some(place) { return place }
+        // It only says something when it fails.
+        let said = std.sys.Fs.read_text(log) ?? ""
+        if !said.trim().is_empty() { fail Failed { why: said.trim().replace("bloodorrent: ", "") } }
+    }
+    fail Failed { why: "the engine doesn't answer" }
+}
+
+/// Runs the engine and the browser page until it's told to stop.
+pub fn serve(c: bloodorrent.engine.Config) needs { Access } fails { Failed, std.sys.IoError, bloodorrent.metainfo.Invalid, std.os.Errno } {
+    let state = std.sync.Mutex.new(bloodorrent.engine.open(c)?)
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let commands: std.sync.Channel<bloodorrent.api.Command> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let wanted = std.sys.SocketAddr.parse(c.settings.remote) ?? fail Failed { why: "remote = \"${c.settings.remote}\" isn't an address such as 127.0.0.1:6880" }
+    let (raw, at) = listen(wanted)?
+    let listener = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move listener)
+    let dir = secrets(c.folder)
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    let token = keep_token(std.path.join(dir, "token"))?
+    // `0.0.0.0` stands for every address, and isn't one to call.
+    let text = at.text()
+    let host = if text.starts_with("0.0.0.0:") || text.starts_with("127.") || text.starts_with("[::") { "localhost" } else { text[..text.rfind(":") ?? text.len()].clone() }
+    let file = std.path.join(dir, "engine.json")
+    std.sys.Fs.write_atomic(file, std.json.encode(Place { address: "$host:${at.port()}", token: token.clone(), pid: std.sys.Process.pid().to_u64() }))?
+    defer { let _ = try std.sys.Fs.remove(file) }
+    // Before any other thread starts, as those would still be ended by the signals.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    scope {
+        let server = fork {
+            let _ = try bloodorrent.remote.serve(listener, at, token, commands, { id => state.with { mut s => s.update(id) } })
+        }
+        let work = fork { bloodorrent.engine.serve(c, state, commands) }
+        while !std.tasks.Task.is_finished(work) {
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { let _ = commands.try_send(.Stop) }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        std.tasks.Task.join_ok(move work)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+priv fn listen(wanted: std.sys.SocketAddr) -> (i32, std.sys.SocketAddr) needs { std.sys.Net } fails { std.sys.IoError } {
+    let k: u16 = 0
+    loop {
+        let at = wanted.with_port(wanted.port() - k)
+        let fd = try { bloodorrent.remote.listen(at)? } catch {
+            e => {
+                k += 1
+                if k >= PORTS_TO_TRY || k >= wanted.port() { fail e }
+                continue
+            }
+        }
+        return (std.os.into_raw(move fd), at)
+    }
+}
+
+/// The token from the last time, so that a link in the browser stays right.
+priv fn keep_token(path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let old = std.sys.Fs.read_text(path) ?? ""
+    if old.trim().len() >= 32 { return old.trim().clone() }
+    let token = bloodorrent.remote.new_token()?
+    std.sys.Fs.write_atomic(path, token)?
+    token
+}

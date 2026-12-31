@@ -1,0 +1,1033 @@
+/// Connections over UDP that give way to other traffic: uTP (BEP 29), the way libtorrent and
+/// uTorrent speak it. No sockets or clock here: datagrams and the time go in, datagrams come out.
+namespace bloodorrent.utp
+
+const HEADER: u64 = 20
+/// The extension that lists packets received ahead of a gap.
+const SACK: u8 = 1
+/// An extension nobody knows, so it's skipped. It makes a packet larger than its payload.
+const PADDING: u8 = 200
+
+/// The most payload in a packet. Every path takes `SMALL`; `BIG` is used once a padded packet of
+/// that size got through. A packet can't be split once it's sent, so it can't be the other way round.
+const SMALL: u64 = 1200
+const BIG: u64 = 1400
+const PADDED_TRIES: u64 = 4
+
+/// The most data to hold for a peer, whether it's early or not read yet.
+pub const WINDOW: u64 = 1_048_576
+/// How far ahead of a gap packets are kept, which is what the longest list of them covers.
+const MAX_EARLY: u64 = 2016
+/// The most data waiting to be sent for the first time.
+const MAX_UNSENT: u64 = 524_288
+/// The fewest bytes a buffer with something in it has.
+const LEAST_BUFFER: u64 = 16_384
+const FIRST_SLOTS: u64 = 64
+/// The most packets for one `flush`, which is also what fits in one segmented send of 64 KiB.
+const BURST: u64 = 46
+
+const FIRST_CWND: u64 = 14_000
+const MAX_CWND: u64 = 8_388_608
+/// Packets that may be on their way at once. Others drop what's more than about 950 packets ahead
+/// of a gap, unless their window is large.
+const LEAST_SPAN: u64 = 900
+const MAX_SPAN: u64 = 8192
+/// The queueing delay to aim for, in microseconds.
+const TARGET: u32 = 100_000
+/// How many bytes the window grows by in a round trip at least, when there's no delay.
+const LEAST_GAIN: u64 = 3000
+/// A packet is lost once a packet sent this many places later has arrived.
+const REORDER: u64 = 3
+
+const MS: u64 = 1_000_000
+const NEVER: u64 = std.u64.MAX
+const FIRST_TIMEOUT: u64 = 1000 * MS
+const MIN_TIMEOUT: u64 = 500 * MS
+const MAX_TIMEOUT: u64 = 15_000 * MS
+/// Timeouts in a row after which the peer is gone, and fewer for one that's coming or going.
+const MAX_TIMEOUTS: u64 = 6
+const FEW_TIMEOUTS: u64 = 3
+/// How long a single packet waits for a second one before it's acknowledged.
+const ACK_DELAY: u64 = 10 * MS
+/// Routers forget about a connection that's quiet for 30 seconds.
+const KEEP_ALIVE: u64 = 29_000 * MS
+const MINUTE: u64 = 60_000 * MS
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Data, Fin, State, Reset, Syn }
+
+/// A packet's header. `from` and `to` are the payload's offsets in the datagram.
+@derive(Copy, Eq, Show)
+pub struct Packet {
+    kind: Kind
+    id: u16
+    seq: u16
+    ack: u16
+    /// When it was sent, and how long our last packet took, by clocks that needn't agree.
+    stamp: u32
+    delay: u32
+    window: u64
+    sack_from: u64
+    sack_to: u64
+    from: u64
+    to: u64
+}
+
+/// The header of a datagram, or nothing if it isn't uTP.
+pub fn read(d: [u8]) -> Option<Packet> {
+    if d.len() < HEADER || d[0] & 15 != 1 { return .None }
+    let kind: Kind = match d[0] >> 4 {
+        0 => .Data
+        1 => .Fin
+        2 => .State
+        3 => .Reset
+        4 => .Syn
+        _ => return .None
+    }
+    let p = Packet {
+        kind, id: std.bytes.load_u16_be(d, 2), seq: std.bytes.load_u16_be(d, 16), ack: std.bytes.load_u16_be(d, 18),
+        stamp: std.bytes.load_u32_be(d, 4), delay: std.bytes.load_u32_be(d, 8), window: std.bytes.load_u32_be(d, 12).to_u64(),
+        sack_from: 0, sack_to: 0, from: HEADER, to: d.len(),
+    }
+    let next = d[1]
+    while next != 0 {
+        if p.to - p.from < 2 { return .None }
+        let start = p.from + 2
+        let len = d[p.from + 1].to_u64()
+        if p.to - start < len { return .None }
+        if next == SACK { p.sack_from = start; p.sack_to = start + len }
+        next = d[p.from]
+        p.from = start + len
+    }
+    .Some(p)
+}
+
+/// The id of the connection it's for, as in `Conn.recv_id`. A reset can also have the id that
+/// connection sends with, one more or less.
+pub fn Packet.recv_id(p: Packet) -> u16 { if p.kind == .Syn { p.id.wrapping_add(1) } else { p.id } }
+
+/// Datagrams to send, one after the other in one buffer.
+pub struct Datagrams {
+    data: std.bytes.Bytes
+    ends: Vec<u64>
+}
+
+pub fn Datagrams.new() -> Datagrams { Datagrams { data: std.bytes.Bytes.new(), ends: [] } }
+pub fn Datagrams.len(o: Datagrams) -> u64 { o.ends.len() }
+pub fn Datagrams.is_empty(o: Datagrams) -> bool { o.ends.is_empty() }
+
+pub fn Datagrams.at(o: Datagrams, i: u64) -> [u8] {
+    o.data.view_range(if i == 0 { 0 } else { o.ends[i - 1] }, o.ends[i])
+}
+
+pub fn Datagrams.clear(mut o: Datagrams) {
+    o.data.clear()
+    o.ends.clear()
+}
+
+priv fn Datagrams.end(mut o: Datagrams) { o.ends.push(o.data.len()) }
+
+/// Tells whoever sent `p` that there's no such connection.
+pub fn refuse(p: Packet, now: u64, mut out: Datagrams) {
+    if p.kind == .Reset { return }
+    push_header(mut out.data, Packet { kind: .Reset, stamp: micros(now), delay: 0, window: 0, seq: 0, ack: p.seq, ..p }, 0)
+    out.end()
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, p: Packet, extension: u8) {
+    let kind: u8 = match p.kind { .Data => 0, .Fin => 1, .State => 2, .Reset => 3, .Syn => 4 }
+    out.push_byte((kind << 4) | 1)
+    out.push_byte(extension)
+    out.push_u16_be(p.id)
+    out.push_u32_be(p.stamp)
+    out.push_u32_be(p.delay)
+    out.push_u32_be(p.window.to_u32())
+    out.push_u16_be(p.seq)
+    out.push_u16_be(p.ack)
+}
+
+priv fn micros(now: u64) -> u32 { (now / 1000).to_u32() }
+
+/// Whether `a` comes before `b`, for numbers that start again at 0.
+priv fn before(a: u16, b: u16) -> bool { a.wrapping_sub(b) >= 0x8000 }
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Connecting
+    Open
+    /// The peer has sent everything it had to, and we have all of it.
+    Closed
+    /// The peer is gone, or refused us.
+    Failed
+}
+
+@derive(Copy, Eq)
+enum Place { Waiting, Flying, Arrived }
+
+/// A packet we've numbered. Its payload is `len` bytes from `at` in all we've sent.
+@derive(Copy)
+struct Sent {
+    at: u64
+    len: u64
+    time: u64
+    /// Counts every transmission, so a packet that's sent again gets a later place.
+    order: u64
+    tries: u64
+    place: Place
+    kind: Kind
+    padded: bool
+}
+
+const BLANK: Sent = Sent { at: 0, len: 0, time: 0, order: 0, tries: 0, place: .Arrived, kind: .Data, padded: false }
+
+pub struct Conn {
+    state: State
+    /// The id in packets to us.
+    recv_id: u16
+    send_id: u16
+    /// Bytes we handed over that haven't been dealt with. `on_packet` adds to it; set it to
+    /// what's left before `flush`, so the peer knows how much more it can send.
+    held: u64
+
+    // What we send. `data` is a ring, as is `sent`, which has the packets from `first` up to
+    // `next`. `kept`, `unsent` and `end` count from the first byte ever sent.
+    data: std.bytes.Bytes
+    kept: u64
+    unsent: u64
+    end: u64
+    sent: Vec<Sent>
+    first: u16
+    next: u16
+    /// Payload of the packets on their way.
+    flying: u64
+    /// How many packets have to be sent (again). None is before `resend`.
+    waiting: u64
+    resend: u16
+    size: u64
+    padded_tries: u64
+    padding: bool
+    /// We answered, and can't send until the peer has shown it knows that.
+    unheard: bool
+    finishing: bool
+    finished: bool
+    /// `flush` stopped before everything that may be sent was.
+    more: bool
+
+    // How much we send.
+    peer_window: u64
+    cwnd: u64
+    /// Below this the window doubles every round trip.
+    threshold: u64
+    /// The window is what kept us from sending more.
+    limited: bool
+    order: u64
+    /// The latest transmission that arrived.
+    newest: u64
+    /// Losses among transmissions before this one have been answered for.
+    recovery: u64
+    repeats: u64
+    /// The lowest of each of the last minutes, and which one is now.
+    bases: [u32; 10]
+    base: u64
+    base_ends: u64
+    delays: [u32; 4]
+    delay: u64
+
+    // When to do something if nothing arrives.
+    rtt: u64
+    rtt_var: u64
+    fastest: u64
+    timeouts: u64
+    timeout_at: u64
+    /// When to send the last packet again, to find out quickly whether the ones before it got lost.
+    tail_at: u64
+    tail_sent: bool
+    heard: u64
+    spoke: u64
+
+    // What we receive. `early` is a ring of packets after `want`, which is missing; they're
+    // among the `span` places from there on.
+    want: u16
+    early: Vec<Option<Vec<u8>>>
+    span: u64
+    early_bytes: u64
+    fin: Option<u16>
+    /// Packets not acknowledged yet, by when they have to be, and whether it can't wait.
+    unacked: u64
+    ack_at: u64
+    ack_now: bool
+    /// The window we last told the peer.
+    told: u64
+    reply: u32
+}
+
+priv fn conn(recv_id: u16, send_id: u16, seq: u16, now: u64) -> Conn {
+    Conn {
+        state: .Open, recv_id, send_id, held: 0,
+        data: std.bytes.Bytes.new(), kept: 0, unsent: 0, end: 0, sent: Vec.filled(FIRST_SLOTS, BLANK), first: seq, next: seq,
+        flying: 0, waiting: 0, resend: seq, size: SMALL, padded_tries: PADDED_TRIES, padding: false,
+        unheard: false, finishing: false, finished: false, more: false,
+        peer_window: 0, cwnd: FIRST_CWND, threshold: MAX_CWND, limited: false, order: 1, newest: 0, recovery: 0, repeats: 0,
+        bases: [0; 10], base: 0, base_ends: 0, delays: [0; 4], delay: 0,
+        rtt: 0, rtt_var: 0, fastest: NEVER, timeouts: 0, timeout_at: NEVER, tail_at: NEVER, tail_sent: false, heard: now, spoke: now,
+        want: 0, early: [], span: 0, early_bytes: 0, fin: .None, unacked: 0, ack_at: NEVER, ack_now: false, told: WINDOW, reply: 0,
+    }
+}
+
+/// Calls a peer. `id` and `seq` should be random; `flush` has the first packet.
+pub fn Conn.call(id: u16, seq: u16, now: u64) -> Conn {
+    let c = conn(id, id.wrapping_add(1), seq, now)
+    c.state = .Connecting
+    c.add(.Syn, 0)
+    c
+}
+
+/// Answers a peer that called us with `p`, which has to be a `Syn`. `seq` should be random.
+pub fn Conn.answer(p: Packet, seq: u16, now: u64) -> Conn {
+    let c = conn(p.id.wrapping_add(1), p.id, seq, now)
+    c.want = p.seq.wrapping_add(1)
+    c.peer_window = p.window
+    c.reply = micros(now).wrapping_sub(p.stamp)
+    c.unheard = true
+    c.ack_now = true
+    c
+}
+
+/// Whether a packet from the peer's address belongs to this connection.
+pub fn Conn.is_for(c: Conn, p: Packet) -> bool {
+    match p.kind {
+        // The peer didn't get our answer. If we called, our own id isn't one it would call with.
+        .Syn => p.id == c.send_id && c.recv_id == p.id.wrapping_add(1)
+        .Reset => p.id == c.recv_id || p.id == c.send_id
+        _ => p.id == c.recv_id
+    }
+}
+
+/// How many bytes `push` takes.
+pub fn Conn.room(c: Conn) -> u64 {
+    if c.finishing || c.state == .Failed { 0 } else { MAX_UNSENT - (c.end - c.unsent) }
+}
+
+/// Queues the start of `d` to be sent, and returns how many bytes that was.
+pub fn Conn.push(mut c: Conn, d: [u8]) -> u64 {
+    let n = std.num.min(d.len(), c.room())
+    if n == 0 { return 0 }
+    let used = c.end - c.kept
+    if used + n > c.data.len() {
+        let size = std.num.max(c.data.len(), LEAST_BUFFER)
+        while size < used + n { size *= 2 }
+        c.resize(size)
+    }
+    let at = c.end & (c.data.len() - 1)
+    let straight = std.num.min(n, c.data.len() - at)
+    c.data.copy_from_slice(at, d, 0, straight)
+    if straight < n { c.data.copy_from_slice(0, d, straight, n - straight) }
+    c.end += n
+    n
+}
+
+/// Moves what's in the ring to one of `size` bytes, a power of two.
+priv fn Conn.resize(mut c: Conn, size: u64) {
+    let data = std.bytes.Bytes.zeroed(size)
+    let at = c.kept
+    while at < c.end {
+        let from = at & (c.data.len() - 1)
+        let to = at & (size - 1)
+        let n = std.num.min(c.end - at, std.num.min(c.data.len() - from, size - to))
+        data.copy_from_slice(to, c.data, from, n)
+        at += n
+    }
+    c.data = data
+}
+
+/// Says that nothing more will be pushed. The peer is told once it has everything.
+pub fn Conn.finish(mut c: Conn) { c.finishing = true }
+
+/// Whether the connection can be forgotten: it failed, or the peer has everything up to our end.
+pub fn Conn.is_over(c: Conn) -> bool { c.state == .Failed || (c.finished && c.first == c.next) }
+
+/// Ends the connection at once, whatever is still on its way.
+pub fn Conn.hang_up(mut c: Conn, now: u64, mut out: Datagrams) {
+    if c.is_over() { return }
+    c.push_head(.Reset, c.next, 0, now, mut out.data)
+    out.end()
+    c.state = .Failed
+}
+
+// Receiving
+
+/// Takes in a packet that `is_for` this connection, read from `d`. What the peer sent next is
+/// added to `inbox`. Call `flush` once all the packets that are there have been taken in.
+pub fn Conn.on_packet(mut c: Conn, p: Packet, d: [u8], now: u64, mut inbox: std.bytes.Bytes) {
+    if c.state == .Failed || !c.is_for(p) { return }
+    if p.kind == .Syn { c.ack_now = true; return }
+    // How many packets it acknowledges. Late packets can be behind on that, but none can be ahead.
+    let acked = p.ack.wrapping_sub(c.first).wrapping_add(1)
+    let late = acked >= 0x8000
+    if !late && acked > c.next.wrapping_sub(c.first) { return }
+    if p.kind == .Reset { c.state = .Failed; return }
+    if c.state == .Connecting {
+        if acked != 1 { return }
+        // An answer has the number that the peer's first data will have.
+        c.want = p.seq
+        c.state = .Open
+        // The peer may not send before it knows that its answer came.
+        c.ack_now = true
+    }
+    c.heard = now
+    if p.stamp != 0 { c.reply = micros(now).wrapping_sub(p.stamp) }
+    if !late { c.on_ack(p, d, acked, now) }
+    c.unheard = false
+    if p.kind is .Data | .Fin { c.take(p, d, now, mut inbox) }
+}
+
+priv fn Conn.take(mut c: Conn, p: Packet, d: [u8], now: u64, mut inbox: std.bytes.Bytes) {
+    if c.unacked == 0 { c.ack_at = now + ACK_DELAY }
+    c.unacked += 1
+    let ahead = p.seq.wrapping_sub(c.want).to_u64()
+    if ahead == 0 && c.state != .Closed {
+        // The peer went beyond the window we gave it.
+        if c.held >= WINDOW { c.ack_now = true; return }
+        if p.kind == .Fin { c.fin = .Some(p.seq) }
+        c.deliver(d[p.from..p.to], mut inbox)
+        if c.span == 0 { return }
+        // A gap was filled, which the peer is waiting to hear.
+        c.ack_now = true
+        c.span -= 1
+        while c.span > 0 {
+            let i = c.want.to_u64() & (c.early.len() - 1)
+            let .Some(next) = std.mem.take(mut c.early[i]) else { return }
+            c.early_bytes -= next.len()
+            c.span -= 1
+            c.deliver(next, mut inbox)
+        }
+        return
+    }
+    c.ack_now = true
+    let len = p.to - p.from
+    // Too far ahead, or behind: then it came before, and our acknowledgement got lost.
+    if ahead >= MAX_EARLY || c.held + c.early_bytes + len > WINDOW || c.state == .Closed { return }
+    if ahead >= c.early.len() { c.widen(ahead + 1) }
+    let i = p.seq.to_u64() & (c.early.len() - 1)
+    if c.early[i] is .Some(_) { return }
+    if p.kind == .Fin { c.fin = .Some(p.seq) }
+    c.early[i] = .Some(d[p.from..p.to].to_vec())
+    c.early_bytes += len
+    c.span = std.num.max(c.span, ahead + 1)
+}
+
+/// Hands over the packet numbered `want`.
+priv fn Conn.deliver(mut c: Conn, payload: [u8], mut inbox: std.bytes.Bytes) {
+    inbox.push_bytes(payload)
+    c.held += payload.len()
+    if c.fin == .Some(c.want) {
+        c.state = .Closed
+        c.ack_now = true
+        // Whatever comes after the end is nonsense.
+        c.early = []
+        c.early_bytes = 0
+        c.span = 0
+    }
+    c.want = c.want.wrapping_add(1)
+}
+
+/// Makes room for `least` places in the ring of early packets.
+priv fn Conn.widen(mut c: Conn, least: u64) {
+    let size = std.num.max(c.early.len(), FIRST_SLOTS)
+    while size < least { size *= 2 }
+    let wider: Vec<Option<Vec<u8>>> = Vec.filled(size, .None)
+    for k in 0..c.span {
+        let seq = c.want.to_u64() + k
+        wider[seq & (size - 1)] = std.mem.take(mut c.early[seq & (c.early.len() - 1)])
+    }
+    c.early = wider
+}
+
+// Acknowledgements
+
+priv fn Conn.on_ack(mut c: Conn, p: Packet, d: [u8], acked: u16, now: u64) {
+    c.peer_window = p.window
+    // uTorrent sends the largest positive number when it doesn't know.
+    if p.delay != 0 && p.delay != 0x7fff_ffff { c.learn_delay(p.delay, now) }
+    let got = Got { packets: 0, bytes: 0, sent: 0 }
+    for _ in 0..acked {
+        c.arrive(c.first, now, mut got)
+        c.kept += c.sent[c.slot(c.first)].len
+        c.first = c.first.wrapping_add(1)
+    }
+    if before(c.resend, c.first) { c.resend = c.first }
+    if acked > 0 { c.repeats = 0 }
+    if p.sack_to > p.sack_from {
+        c.on_sack(d[p.sack_from..p.sack_to], now, mut got)
+    } else if acked == 0 && p.kind == .State && c.first != c.next {
+        c.repeats += 1
+        if c.repeats == REORDER { c.lose(c.first) }
+    }
+    if acked == 0 && got.packets == 0 { return }
+    c.timeouts = 0
+    c.tail_sent = false
+    c.timeout_at = NEVER
+    c.tail_at = NEVER
+    if got.sent != 0 { c.learn_rtt(now.saturating_sub(got.sent)) }
+    if c.first != c.next { c.set_timers(now) }
+    if got.bytes > 0 { c.adjust(got.bytes) }
+}
+
+/// What an acknowledgement was about: the packets it's the first for, their payload, and when the
+/// last of them that was sent only once was sent.
+struct Got { packets: u64, bytes: u64, sent: u64 }
+
+priv fn Conn.slot(c: Conn, seq: u16) -> u64 { seq.to_u64() & (c.sent.len() - 1) }
+
+priv fn Conn.arrive(mut c: Conn, seq: u16, now: u64, mut got: Got) {
+    let i = c.slot(seq)
+    let s = c.sent[i]
+    match s.place {
+        .Arrived => return
+        .Flying => c.flying -= s.len
+        .Waiting => c.waiting -= 1
+    }
+    c.sent[i].place = .Arrived
+    got.packets += 1
+    got.bytes += s.len
+    if s.tries == 1 { got.sent = std.num.max(got.sent, s.time) }
+    // Of a packet sent again, it could be the first transmission that arrived.
+    if s.tries == 1 || now.saturating_sub(s.time) >= c.fastest { c.newest = std.num.max(c.newest, s.order) }
+    if s.padded {
+        c.padding = false
+        if s.tries == 1 { c.size = BIG } else { c.padded_tries -= 1 }
+    }
+}
+
+/// Takes in the bits for the packets from `first + 1` on; `first` itself is missing.
+priv fn Conn.on_sack(mut c: Conn, bits: [u8], now: u64, mut got: Got) {
+    let count = c.next.wrapping_sub(c.first).to_u64()
+    if count < 2 { return }
+    let covered = std.num.min(bits.len(), (count + 6) / 8)
+    let last: u64 = 0
+    for i in 0..covered {
+        if bits[i] == 0 { continue }
+        for k in 0..8 {
+            let n = i * 8 + k + 1
+            if n >= count { break }
+            if (bits[i] >> k.to_u8()) & 1 == 0 { continue }
+            c.arrive(c.first.wrapping_add(n.to_u16()), now, mut got)
+            last = n
+        }
+    }
+    if last == 0 { return }
+    c.check_late(c.first)
+    for i in 0..=(last - 1) / 8 {
+        if bits[i] == 255 { continue }
+        for k in 0..8 {
+            let n = i * 8 + k + 1
+            if n >= last { break }
+            if (bits[i] >> k.to_u8()) & 1 == 0 { c.check_late(c.first.wrapping_add(n.to_u16())) }
+        }
+    }
+}
+
+/// Gives up on a missing packet if later ones have arrived.
+priv fn Conn.check_late(mut c: Conn, seq: u16) {
+    if c.sent[c.slot(seq)].order + REORDER <= c.newest { c.lose(seq) }
+}
+
+priv fn Conn.lose(mut c: Conn, seq: u16) {
+    let i = c.slot(seq)
+    let s = c.sent[i]
+    if s.place != .Flying { return }
+    c.set_waiting(seq)
+    // A padded packet may have been too large, which says nothing about how busy the path is.
+    if s.order < c.recovery || (s.padded && s.tries == 1) { return }
+    c.recovery = c.order
+    c.threshold = std.num.max(c.cwnd / 2, 2 * c.size)
+    c.cwnd = c.threshold
+}
+
+priv fn Conn.set_waiting(mut c: Conn, seq: u16) {
+    let i = c.slot(seq)
+    c.sent[i].place = .Waiting
+    c.flying -= c.sent[i].len
+    c.waiting += 1
+    if before(seq, c.resend) { c.resend = seq }
+}
+
+priv fn Conn.learn_rtt(mut c: Conn, sample: u64) {
+    c.fastest = std.num.min(c.fastest, sample)
+    if c.rtt == 0 {
+        c.rtt = std.num.max(sample, 1)
+        c.rtt_var = sample / 2
+    } else {
+        let off = if sample > c.rtt { sample - c.rtt } else { c.rtt - sample }
+        c.rtt_var = (c.rtt_var * 3 + off) / 4
+        c.rtt = std.num.max((c.rtt * 7 + sample) / 8, 1)
+    }
+    // A packet can't have queued for longer than it took.
+    c.delay = std.num.min(c.delay, sample / 1000)
+}
+
+/// Works out how long our packets queue: by how much more they take than the fastest did lately.
+priv fn Conn.learn_delay(mut c: Conn, sample: u32, now: u64) {
+    if c.base_ends == 0 {
+        c.bases = [sample; 10]
+        c.base_ends = now + MINUTE
+    } else if now >= c.base_ends {
+        c.base = (c.base + 1) % 10
+        c.bases[c.base] = sample
+        c.base_ends = now + MINUTE
+    }
+    let queued: u32 = 0
+    for i in 0..c.bases.len() {
+        let more = sample.wrapping_sub(c.bases[i])
+        if more < 0x8000_0000 { queued = std.num.max(queued, more) } else { c.bases[c.base] = sample }
+    }
+    // The shortest of a few, as any one of them can be held up by a busy computer.
+    c.delays = [c.delays[1], c.delays[2], c.delays[3], queued]
+    for x in c.delays { queued = std.num.min(queued, x) }
+    c.delay = queued.to_u64()
+}
+
+/// Opens or closes the window (LEDBAT), after `bytes` have arrived.
+priv fn Conn.adjust(mut c: Conn, bytes: u64) {
+    if c.cwnd < c.threshold && c.delay >= TARGET.to_u64() { c.threshold = c.cwnd }
+    if !c.limited && c.delay <= TARGET.to_u64() { return }
+    if c.cwnd < c.threshold {
+        c.cwnd = std.num.min(c.cwnd + bytes, c.threshold)
+        return
+    }
+    // In proportion to the window, so that a fast path is filled again in a few round trips.
+    let gain = std.num.max(c.cwnd / 8, LEAST_GAIN).to_f64()
+    let off = std.num.max(1.0 - c.delay.to_f64() / TARGET.to_f64(), -1.0)
+    let share = std.num.min(bytes.to_f64() / c.cwnd.to_f64(), 1.0)
+    let cwnd = c.cwnd.to_f64() + gain * off * share
+    c.cwnd = std.num.clamp(cwnd.to_u64(), 2 * c.size, MAX_CWND)
+    c.threshold = std.num.min(c.threshold, c.cwnd)
+}
+
+// Sending
+
+/// Adds the datagrams to send now to `out`. Call it after `on_packet`, `push` and `finish`, and
+/// at `next_wake`. What the socket has no room for should be kept and sent before calling again.
+pub fn Conn.flush(mut c: Conn, now: u64, mut out: Datagrams) {
+    if c.state == .Failed { return }
+    if now >= c.timeout_at { c.time_out(now) }
+    if c.state == .Failed { return }
+    c.more = false
+    let most = out.len() + BURST
+    if now >= c.tail_at { c.send_tail(now, mut out) }
+    while c.waiting > 0 && (c.flying == 0 || c.flying + c.size <= c.cwnd) {
+        if out.len() >= most { c.more = true; return }
+        while c.sent[c.slot(c.resend)].place != .Waiting { c.resend = c.resend.wrapping_add(1) }
+        c.transmit(c.resend, now, mut out)
+    }
+    if c.state != .Connecting && c.waiting == 0 { c.send_new(now, most, mut out) }
+    let quiet = c.state != .Connecting && now >= c.spoke + KEEP_ALIVE
+    if quiet && c.kept == c.end { c.data = std.bytes.Bytes.new() }
+    if quiet || c.owes_ack(now) { c.push_state(now, mut out) }
+}
+
+/// When to call `flush` at the latest. 0 means right away.
+pub fn Conn.next_wake(c: Conn) -> u64 {
+    if c.is_over() { return NEVER }
+    if c.more || c.owes_ack(0) { return 0 }
+    let at = std.num.min(c.timeout_at, std.num.min(c.tail_at, c.spoke + KEEP_ALIVE))
+    if c.unacked > 0 { std.num.min(at, c.ack_at) } else { at }
+}
+
+priv fn Conn.send_new(mut c: Conn, now: u64, most: u64, mut out: Datagrams) {
+    let count = c.next.wrapping_sub(c.first).to_u64()
+    if count == 0 && now.saturating_sub(c.spoke) > c.patience() && c.cwnd > FIRST_CWND {
+        // The path may have changed since, so a whole window at once could be too much.
+        c.threshold = std.num.max(c.threshold, c.cwnd)
+        c.cwnd = FIRST_CWND
+    }
+    let span = std.num.clamp(c.peer_window / BIG, LEAST_SPAN, MAX_SPAN)
+    // An empty queue or the peer's window say nothing about the path.
+    let limited = false
+    while c.unsent < c.end && !c.unheard && count < span {
+        let len = std.num.min(c.end - c.unsent, c.size)
+        if c.flying + len > c.peer_window && !(count == 0 && now >= c.timeout_at) {
+            // Its word that there's room again may get lost, so one packet is tried after a while.
+            if count == 0 && c.timeout_at == NEVER { c.timeout_at = now + c.patience() }
+            break
+        }
+        if c.flying > 0 && c.flying + len > c.cwnd { limited = true; break }
+        if out.len() >= most { c.more = true; return }
+        if count == 0 { c.timeout_at = NEVER }
+        let seq = c.next
+        c.add(.Data, len)
+        if len == SMALL && c.size == SMALL && !c.padding && c.padded_tries > 0 {
+            c.padding = true
+            c.sent[c.slot(seq)].padded = true
+        }
+        c.transmit(seq, now, mut out)
+        count += 1
+    }
+    c.limited = limited
+    if c.finishing && !c.finished && c.unsent == c.end && !c.unheard {
+        c.finished = true
+        let seq = c.next
+        c.add(.Fin, 0)
+        c.transmit(seq, now, mut out)
+    }
+}
+
+/// Numbers the next packet, with the next `len` bytes.
+priv fn Conn.add(mut c: Conn, kind: Kind, len: u64) {
+    let count = c.next.wrapping_sub(c.first).to_u64()
+    if count == c.sent.len() {
+        let wider = Vec.filled(count * 2, BLANK)
+        for k in 0..count {
+            let seq = c.first.wrapping_add(k.to_u16())
+            wider[seq.to_u64() & (count * 2 - 1)] = c.sent[c.slot(seq)]
+        }
+        c.sent = wider
+    }
+    let i = c.slot(c.next)
+    c.sent[i] = Sent { at: c.unsent, len, kind, place: .Waiting, ..BLANK }
+    c.waiting += 1
+    c.unsent += len
+    c.next = c.next.wrapping_add(1)
+}
+
+priv fn Conn.transmit(mut c: Conn, seq: u16, now: u64, mut out: Datagrams) {
+    let i = c.slot(seq)
+    if c.sent[i].place == .Waiting { c.waiting -= 1 } else { c.flying -= c.sent[i].len }
+    c.sent[i].place = .Flying
+    c.sent[i].time = now
+    c.sent[i].order = c.order
+    c.sent[i].tries += 1
+    c.order += 1
+    let s = c.sent[i]
+    c.flying += s.len
+    if s.padded && s.tries == 1 {
+        c.push_head(s.kind, seq, PADDING, now, mut out.data)
+        let pad = BIG - s.len - 2
+        out.data.push_byte(0)
+        out.data.push_byte(pad.to_u8())
+        out.data.resize(out.data.len() + pad, 0)
+    } else {
+        c.push_head(s.kind, seq, 0, now, mut out.data)
+    }
+    if s.len > 0 {
+        let at = s.at & (c.data.len() - 1)
+        let straight = std.num.min(s.len, c.data.len() - at)
+        out.data.push_bytes(c.data.view_range(at, at + straight))
+        if straight < s.len { out.data.push_bytes(c.data.view_range(0, s.len - straight)) }
+    }
+    out.end()
+    if c.timeout_at == NEVER { c.set_timers(now) } else { c.set_tail(now) }
+}
+
+/// Room for more from the peer.
+priv fn Conn.window(c: Conn) -> u64 { WINDOW.saturating_sub(c.held + c.early_bytes) }
+
+priv fn Conn.push_head(mut c: Conn, kind: Kind, seq: u16, extension: u8, now: u64, mut out: std.bytes.Bytes) {
+    c.told = c.window()
+    c.spoke = now
+    // The peer has to hear about gaps, which only `push_state` tells.
+    if c.span == 0 { c.acknowledged() }
+    let id = if kind == .Syn { c.recv_id } else { c.send_id }
+    push_header(mut out, Packet {
+        kind, id, seq, ack: c.want.wrapping_sub(1), stamp: micros(now), delay: c.reply, window: c.told,
+        sack_from: 0, sack_to: 0, from: 0, to: 0,
+    }, extension)
+}
+
+priv fn Conn.acknowledged(mut c: Conn) {
+    c.unacked = 0
+    c.ack_now = false
+}
+
+priv fn Conn.owes_ack(c: Conn, now: u64) -> bool {
+    if c.state == .Connecting { return false }
+    if c.ack_now || c.unacked >= 2 || (c.unacked > 0 && now >= c.ack_at) { return true }
+    // The peer may have stopped for lack of room.
+    c.told < WINDOW / 4 && c.window() >= c.told + WINDOW / 4
+}
+
+/// Sends an acknowledgement, with a bit for each packet after the first missing one.
+priv fn Conn.push_state(mut c: Conn, now: u64, mut out: Datagrams) {
+    if c.span < 2 {
+        c.push_head(.State, c.next, 0, now, mut out.data)
+    } else {
+        c.push_head(.State, c.next, SACK, now, mut out.data)
+        c.acknowledged()
+        let len = (c.span - 1 + 31) / 32 * 4
+        out.data.push_byte(0)
+        out.data.push_byte(len.to_u8())
+        for i in 0..len {
+            let bits: u8 = 0
+            for k in 0..8 {
+                let n = i * 8 + k + 1
+                if n >= c.span { break }
+                if c.early[(c.want.to_u64() + n) & (c.early.len() - 1)] is .Some(_) { bits |= 1 << k.to_u8() }
+            }
+            out.data.push_byte(bits)
+        }
+    }
+    out.end()
+}
+
+// Timers
+
+/// How long to wait for an answer before sending again: longer each time.
+priv fn Conn.patience(c: Conn) -> u64 {
+    let once = if c.rtt == 0 { FIRST_TIMEOUT } else { std.num.max(c.rtt + 4 * c.rtt_var, MIN_TIMEOUT) }
+    std.num.min(once << std.num.min(c.timeouts, 5), MAX_TIMEOUT)
+}
+
+priv fn Conn.set_timers(mut c: Conn, now: u64) {
+    c.timeout_at = now + c.patience()
+    c.set_tail(now)
+}
+
+priv fn Conn.set_tail(mut c: Conn, now: u64) {
+    c.tail_at = if c.tail_sent || c.timeouts > 0 || c.rtt == 0 { NEVER } else { now + c.rtt + 4 * c.rtt_var + 2 * ACK_DELAY }
+}
+
+/// If the last packets of a burst are lost, nothing after them shows it. Rather than wait for the
+/// timeout, the very last one is sent again.
+priv fn Conn.send_tail(mut c: Conn, now: u64, mut out: Datagrams) {
+    c.tail_sent = true
+    c.tail_at = NEVER
+    let seq = c.next.wrapping_sub(1)
+    while seq != c.first && c.sent[c.slot(seq)].place == .Arrived { seq = seq.wrapping_sub(1) }
+    if c.sent[c.slot(seq)].place == .Flying { c.transmit(seq, now, mut out) }
+}
+
+priv fn Conn.time_out(mut c: Conn, now: u64) {
+    // Nothing is on its way: it's time to try a packet that the peer has no room for.
+    if c.first == c.next { c.timeouts += 1; return }
+    c.timeouts += 1
+    let most = if c.state == .Connecting || c.finished { FEW_TIMEOUTS } else { MAX_TIMEOUTS }
+    // One that answers without taking the packet only has no room for it.
+    if c.timeouts >= most && c.heard <= c.sent[c.slot(c.first)].time { c.state = .Failed; return }
+    for k in 0..c.next.wrapping_sub(c.first) {
+        let seq = c.first.wrapping_add(k)
+        if c.sent[c.slot(seq)].place == .Flying { c.set_waiting(seq) }
+    }
+    if c.timeouts == 1 { c.threshold = std.num.max(c.cwnd / 2, 2 * c.size) }
+    c.cwnd = 2 * c.size
+    c.recovery = c.order
+    c.timeout_at = NEVER
+    c.tail_at = NEVER
+}
+
+/// One direction of a simulated path. `loss`, `late` and `twice` are in percent of the packets.
+struct Pipe {
+    delay: u64
+    loss: u64 = 0
+    late: u64 = 0
+    twice: u64 = 0
+    /// Bytes a second, and how many can wait for their turn. A `rate` of 0 has no limit.
+    rate: u64 = 0
+    queue: u64 = 0
+    /// Larger datagrams don't fit.
+    largest: u64 = 1500
+    free_at: u64 = 0
+    coming: std.VecDeque<(u64, Vec<u8>)>
+    /// Overtaken by others.
+    slow: Vec<(u64, Vec<u8>)>
+}
+
+priv fn Pipe.put(mut p: Pipe, d: [u8], now: u64, mut rng: std.rand.Rng) {
+    if d.len() > p.largest || rng.below(100) < p.loss { return }
+    let at = now + p.delay
+    if p.rate > 0 {
+        let start = std.num.max(p.free_at, now)
+        if (start - now) * p.rate / 1_000_000_000 > p.queue { return }
+        p.free_at = start + (d.len() + 28) * 1_000_000_000 / p.rate
+        at = p.free_at + p.delay
+    }
+    if rng.below(100) < p.twice { p.slow.push((at + rng.below(p.delay + 1), d.to_vec())) }
+    if rng.below(100) < p.late { p.slow.push((at + rng.below(p.delay + 1), d.to_vec())) } else { p.coming.push_back((at, d.to_vec())) }
+}
+
+priv fn Pipe.next(p: Pipe) -> u64 {
+    let at = if p.coming.front() is .Some(x) { x.0 } else { NEVER }
+    for x in p.slow { at = std.num.min(at, x.0) }
+    at
+}
+
+/// The end of a path: a connection, and what it's to send and has received.
+struct End { c: Conn, source: std.bytes.Bytes, pushed: u64, inbox: std.bytes.Bytes, stuck: bool }
+
+priv fn End.receive(mut e: End, mut p: Pipe, now: u64) {
+    while p.coming.front() is .Some(x) && x.0 <= now {
+        let .Some((_, d)) = p.coming.pop_front() else { return }
+        e.on_datagram(d, now)
+    }
+    let i: u64 = 0
+    while i < p.slow.len() {
+        if p.slow[i].0 > now { i += 1; continue }
+        let (_, d) = p.slow.swap_remove(i) ?? return
+        e.on_datagram(d, now)
+    }
+}
+
+priv fn End.on_datagram(mut e: End, d: [u8], now: u64) {
+    let .Some(h) = read(d) else { return }
+    e.c.on_packet(h, d, now, mut e.inbox)
+}
+
+priv fn End.send(mut e: End, mut p: Pipe, now: u64, mut rng: std.rand.Rng, mut out: Datagrams) {
+    e.pushed += e.c.push(e.source.view_range(e.pushed, e.source.len()))
+    if e.pushed == e.source.len() { e.c.finish() }
+    out.clear()
+    e.c.flush(now, mut out)
+    for i in 0..out.len() { p.put(out.at(i), now, mut rng) }
+}
+
+priv fn end(move c: Conn, n: u64, seed: u64) -> End {
+    End { c, source: std.bytes.Bytes.from_vec(std.rand.stream_bytes(seed, n)), pushed: 0, inbox: std.bytes.Bytes.new(), stuck: false }
+}
+
+struct Net { a: End, b: End, there: Pipe, back: Pipe, rng: std.rand.Rng, now: u64 }
+
+priv fn pipe(delay_ms: u64) -> Pipe { Pipe { delay: delay_ms * MS, coming: std.VecDeque.new(), slow: [] } }
+
+/// Two ends that have met, with bytes to send in both directions.
+priv fn meet(there: Pipe, back: Pipe, forth: u64, reply: u64, seed: u64) -> Net fails { std.NotFound } {
+    let now = 5000 * MS
+    let a = Conn.call(0xffff, 0xfff0, now)
+    let out = Datagrams.new()
+    a.flush(now, mut out)
+    let .Some(call) = read(out.at(0)) else { fail std.NotFound {} }
+    let b = Conn.answer(call, 0xfffe, now)
+    Net { a: end(a, forth, seed), b: end(b, reply, seed + 1), there: there.clone(), back: back.clone(), rng: std.rand.seeded(seed), now }
+}
+
+/// Runs until both ends are done or `seconds` have passed. How long it took, in milliseconds.
+priv fn Net.run(mut n: Net, seconds: u64) -> u64 {
+    let start = n.now
+    let out = Datagrams.new()
+    while n.now < start + seconds * 1000 * MS && !(n.a.c.is_over() && n.b.c.is_over()) {
+        n.a.receive(mut n.back, n.now)
+        n.b.receive(mut n.there, n.now)
+        n.a.c.held = 0
+        if !n.b.stuck { n.b.c.held = 0 }
+        n.a.send(mut n.there, n.now, mut n.rng, mut out)
+        n.b.send(mut n.back, n.now, mut n.rng, mut out)
+        let next = std.num.min(std.num.min(n.there.next(), n.back.next()), std.num.min(n.a.c.next_wake(), n.b.c.next_wake()))
+        if next != NEVER { n.now = std.num.max(n.now, next) }
+    }
+    (n.now - start) / MS
+}
+
+priv fn Net.is_whole(n: Net) -> bool {
+    bloodorrent.wire.same(n.a.source, n.b.inbox) && bloodorrent.wire.same(n.b.source, n.a.inbox)
+}
+
+test "headers are read, past extensions we don't know" {
+    let d = b"\x01\x07\x12\x34\x00\x00\x00\x01\x00\x00\x00\x02\x00\x10\x00\x00\xff\xfe\x00\x09\x01\x02\xaa\xbb\x00\x04\x05\x00\x00\x00xyz"
+    let p = Packet { kind: .Data, id: 0x1234, seq: 0xfffe, ack: 9, stamp: 1, delay: 2, window: 1_048_576, sack_from: 26, sack_to: 30, from: 30, to: 33 }
+    assert read(d) == .Some(p)
+    // Cut anywhere before the payload, it's not a packet.
+    for n in 0..30 { assert read(d[0..n]) is .None }
+    assert read(b"\x51\x00\x12\x34\x00\x00\x00\x01\x00\x00\x00\x02\x00\x10\x00\x00\xff\xfe\x00\x09") is .None
+}
+
+test "everything arrives whole and in order, whatever the network does" {
+    for loss in [0u64, 2, 10] {
+        let path = Pipe { loss, late: 3, twice: 3, ..pipe(20) }
+        let n = meet(path, path, 3_000_000, 500_000, loss + 1)?
+        let _ = n.run(100)
+        assert n.is_whole()
+        assert n.a.c.state == .Closed && n.b.c.state == .Closed && n.a.c.is_over() && n.b.c.is_over()
+    }
+}
+
+test "one connection fills a fast and long path" {
+    // 100 Mbit/s with 80 ms for a round trip, and a router that holds 100 ms of it.
+    let n = meet(Pipe { rate: 12_500_000, queue: 1_250_000, ..pipe(40) }, pipe(40), 60_000_000, 0, 7)?
+    // It takes 4.8 seconds at least.
+    assert n.run(60) < 4800 * 10 / 8
+    assert n.is_whole()
+}
+
+test "gives way when packets have to queue" {
+    // The router could hold a whole second.
+    let n = meet(Pipe { rate: 1_250_000, queue: 1_250_000, ..pipe(20) }, pipe(20), 10_000_000, 0, 3)?
+    let _ = n.run(5)
+    assert n.a.c.delay > 80_000 && n.a.c.delay < 120_000
+    assert n.run(60) < 4000 && n.is_whole()
+}
+
+test "a path that drops large packets only gets small ones" {
+    let n = meet(Pipe { largest: 1300, ..pipe(10) }, pipe(10), 1_000_000, 0, 5)?
+    assert n.run(60) < 3000 && n.is_whole() && n.a.c.size == SMALL
+    let n = meet(pipe(10), pipe(10), 1_000_000, 0, 5)?
+    assert n.run(60) < 3000 && n.is_whole() && n.a.c.size == BIG
+}
+
+test "a peer that doesn't read stops the sender, until it does" {
+    let n = meet(pipe(10), pipe(10), 3_000_000, 0, 5)?
+    n.b.stuck = true
+    let _ = n.run(60)
+    assert n.b.inbox.len() >= WINDOW && n.b.inbox.len() < WINDOW + BIG
+    assert n.a.c.state != .Failed
+    n.b.stuck = false
+    assert n.run(60) < 20_000 && n.is_whole()
+}
+
+test "a peer that's gone or refuses us ends in failure" {
+    let c = Conn.call(1, 1, 0)
+    let out = Datagrams.new()
+    while c.state == .Connecting { c.flush(c.next_wake(), mut out) }
+    assert c.state == .Failed && c.next_wake() == NEVER && out.len() == FEW_TIMEOUTS
+    let n = meet(pipe(10), pipe(10), 60_000_000, 0, 5)?
+    let _ = n.run(1)
+    assert !n.a.c.is_over()
+    n.there.loss = 100
+    n.back.loss = 100
+    assert n.run(200) < 60_000 && n.a.c.state == .Failed
+    let c = Conn.call(1, 1, 0)
+    let (sent, inbox) = (Datagrams.new(), std.bytes.Bytes.new())
+    c.flush(0, mut sent)
+    let .Some(call) = read(sent.at(0)) else { fail std.NotFound {} }
+    refuse(call, 0, mut out)
+    let refusal = out.at(out.len() - 1)
+    let .Some(p) = read(refusal) else { fail std.NotFound {} }
+    c.on_packet(p, refusal, MS, mut inbox)
+    assert c.state == .Failed
+}
+
+/// A number at most half of `spread` from `seq`.
+priv fn near(seq: u16, spread: u64, mut rng: std.rand.Rng) -> u16 {
+    seq.wrapping_add(rng.below(spread).to_u16()).wrapping_sub((spread / 2).to_u16())
+}
+
+test "hostile packets do no harm" {
+    let rng = std.rand.seeded(11)
+    let inbox = std.bytes.Bytes.new()
+    let out = Datagrams.new()
+    for round in 0..200 {
+        let now = 1000 * MS
+        let c = Conn.call(7, rng.next().to_u16(), now)
+        let _ = c.push(std.rand.stream_bytes(round, 100_000))
+        for _ in 0..200 {
+            c.flush(now, mut out)
+            while c.more { c.flush(now, mut out) }
+            out.clear()
+            assert c.next_wake() > now
+            let edges: [u32; 5] = [0, 1, 0x7fff_ffff, 0xffff_ffff, rng.next().to_u32()]
+            let kind: Kind = match rng.below(100) { 0 => .Reset, 1 => .Syn, 2 => .Fin, x => if x < 40 { .State } else { .Data } }
+            let p = Packet {
+                kind, id: 7, seq: near(c.want, if round % 2 == 0 { 20 } else { 65_535 }, mut rng), ack: near(c.next, if round % 3 == 0 { 65_535 } else { 90 }, mut rng),
+                stamp: edges[rng.below(5)], delay: edges[rng.below(5)], window: edges[rng.below(5)].to_u64(), sack_from: 0, sack_to: 0, from: 0, to: 0,
+            }
+            let d = std.bytes.Bytes.new()
+            push_header(mut d, p, rng.below(3).to_u8())
+            let noise = rng.below(60)
+            if noise > 1 {
+                d.push_byte(0)
+                d.push_byte(rng.below(noise).to_u8())
+                for _ in 0..noise { d.push_byte(rng.next().to_u8()) }
+            }
+            if read(d) is .Some(h) { c.on_packet(h, d, now, mut inbox) }
+            now += rng.below(300) * MS
+            assert c.early_bytes <= WINDOW && c.early.len() <= 2048 && c.sent.len() <= MAX_SPAN && c.cwnd >= 2 * SMALL
+        }
+    }
+}

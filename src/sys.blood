@@ -1,0 +1,185 @@
+/// What the operating system has to be asked for directly: free disk space, and running other programs.
+namespace bloodorrent.sys
+
+/// What `statvfs` fills in. It takes less room than this on every system.
+@repr(C)
+@derive(Copy)
+struct Space { words: [u64; 32] }
+
+/// A socket address as the system writes it.
+@repr(C)
+@derive(Copy)
+struct Name { bytes: [u8; 128] }
+
+@target(os: "linux", os: "macos")
+pub shareable extern service DiskSys {
+    fn statvfs(path: std.ffi.CStr, mut out: Space) -> i32 fails { std.os.Errno } = "statvfs";
+    fn getrlimit(what: i32, mut out: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
+    fn setrlimit(what: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
+    fn getpeername(fd: i32, mut out: Name, mut len: u32) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+@target(os: "windows")
+pub shareable extern service WinDiskSys {
+    fn free_space(@ptr path: Option<[u16]>, mut free: u64, mut total: u64, mut all_free: u64) -> i32 = "GetDiskFreeSpaceExW";
+}
+
+/// For the calls below. `main` provides it.
+pub bundle Access = { DiskSys, WinDiskSys, std.os.Libc }
+
+@derive(Copy)
+@repr(C)
+struct Limit { now: u64, most: u64 }
+
+/// Lets this process open as many files and connections as the system allows it to.
+pub fn allow_many_files() needs { Access } {
+    if std.os.target() is .Windows { return }
+    let what: i32 = if std.os.linux() { 7 } else { 8 }
+    let limit = Limit { now: 0, most: 0 }
+    if (try DiskSys.getrlimit(what, mut limit)).is_err() { return }
+    // macOS says that there's no limit, and refuses more than this.
+    let want = std.num.min(limit.most, if std.os.linux() { 1_048_576 } else { 10_240 })
+    if want > limit.now { let _ = try DiskSys.setrlimit(what, Limit { now: want, most: limit.most }) }
+}
+
+/// Bytes that can still be written to the disk with the folder `path`, if the system says so.
+pub fn free_space(path: str) -> Option<u64> needs { Access } {
+    if std.os.target() is .Windows {
+        let (free, total, all): (u64, u64, u64) = (0, 0, 0)
+        let ok = WinDiskSys.free_space(.Some(wide(path)), mut free, mut total, mut all)
+        return if ok != 0 { .Some(free) } else { .None }
+    }
+    let s = Space { words: [0; 32] }
+    try {
+        provide { std.mem.Arena } { let _ = DiskSys.statvfs(std.ffi.CStr.from_str(path)?, mut s)? }
+    } catch { std.Malformed { .. } | std.os.Errno { .. } => return .None }
+    // Blocks are counted in 64 bits on Linux and in 32 on macOS. The size of one is the second word on both.
+    let blocks = if std.os.target() is .MacOs { s.words[3] & 0xffff_ffff } else { s.words[4] }
+    .Some(blocks.saturating_mul(s.words[1]))
+}
+
+/// Who is at the other end of a connection. Unspecified, with port 0, if the system doesn't say.
+pub fn peer_of(raw: i32) -> std.sys.SocketAddr needs { Access } {
+    let unknown = std.sys.SocketAddr.unspecified(0)
+    if std.os.target() is .Windows {
+        let ip = std.sys.win_net_peer_addr(raw) ?? return unknown
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), 0)
+    }
+    let (n, len): (Name, u32) = (Name { bytes: [0; 128] }, 128)
+    let _ = DiskSys.getpeername(raw, mut n, mut len) ?? return unknown
+    let family = if std.os.target() is .MacOs { n.bytes[1] } else { n.bytes[0] }
+    let found: Vec<std.sys.SocketAddr> = []
+    let compact = std.bytes.Bytes.new()
+    if family == 2 {
+        compact.push_bytes(n.bytes[4..8])
+        compact.push_bytes(n.bytes[2..4])
+        bloodorrent.wire.push_peers(mut found, compact)
+    } else {
+        compact.push_bytes(n.bytes[8..24])
+        compact.push_bytes(n.bytes[2..4])
+        bloodorrent.wire.push_peers6(mut found, compact)
+    }
+    if found.is_empty() { unknown } else { found[0] }
+}
+
+/// UTF-16 with a zero at the end.
+priv fn wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in text.chars() {
+        let n: u32 = c
+        if n < 0x10000 { out.push(n.to_u16()); continue }
+        out.push((0xd800 + ((n - 0x10000) >> 10)).to_u16())
+        out.push((0xdc00 + ((n - 0x10000) & 0x3ff)).to_u16())
+    }
+    out.push(0)
+    out
+}
+
+/// What the programs below are told, in environment variables, so that a torrent's name can't
+/// become a part of a command.
+pub struct Finished { name: str, dir: str, hash: str, size: u64 }
+
+/// Starts the user's own command line for a finished torrent. It isn't waited for, so that it can
+/// go on for as long as it likes.
+pub fn run_command(line: str, f: Finished, vars: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command(if std.os.windows() { "cmd.exe" } else { "/bin/sh" })
+    cmd.env = .Some(environment(f, vars))
+    if std.os.windows() {
+        cmd.raw_win_args = .Some("/d /s /c \"$line\"")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) ?? return
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+        }
+        return
+    }
+    cmd.args = ["-c", "(\n$line\n) &"]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Shows a desktop notification, where there's a program for that.
+pub fn notify(f: Finished, vars: Vec<str>) needs { std.sys.Process } {
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .MacOs => ("osascript", ["-e", "display notification (system attribute \"TORRENT_NAME\") with title \"Download complete\""])
+        .Windows => ("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", BALLOON])
+        // `--` keeps a name that starts with `-` from being an option.
+        _ => ("notify-send", ["-a", "bloodorrent", "-i", "folder-download", "--", "Download complete", plain(f.name)])
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.env = .Some(environment(f, vars))
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 20_000_000_000
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+const BALLOON: str = r#"Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(8000, 'Download complete', $env:TORRENT_NAME, 'Info'); Start-Sleep 9; $n.Dispose()"#
+
+/// Notifications can have markup in them.
+priv fn plain(name: str) -> str { name.replace("&", "&amp;").replace("<", "&lt;") }
+
+/// This process's own environment variables, for the programs that it runs.
+pub fn variables() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() { if !key.starts_with("TORRENT_") { out.push("$key=$value") } }
+    out
+}
+
+/// `cmd` puts variables into a line before it reads it, so these could end one command and start another.
+priv fn harmless(name: str) -> str {
+    let out = name.clone()
+    for c in ["&", "|", "<", ">", "^", "%", "!", "\"", "\r", "\n"] { out = out.replace(c, "_") }
+    out
+}
+
+priv fn environment(f: Finished, vars: Vec<str>) -> Vec<str> {
+    let out = vars.clone()
+    for (key, value) in [("NAME", if std.os.windows() { harmless(f.name) } else { f.name.clone() }), ("DIR", f.dir.clone()), ("HASH", f.hash.clone())] { out.push("TORRENT_$key=${value.replace("\0", "")}") }
+    out.push("TORRENT_SIZE=${f.size}")
+    out
+}
+
+test "free space is known, and a missing folder isn't" {
+    provide { DiskSys, WinDiskSys, std.os.Libc } {
+        let .Some(free) = free_space(".") else { fail std.NotFound {} }
+        assert free > 0 && free < 1 << 60
+        assert free_space("/no such folder") is .None
+    }
+}
+
+test "text becomes UTF-16" { assert wide("a\u{20ac}\u{1f600}") == [97, 0x20ac, 0xd83d, 0xde00, 0] }
+
+test "a command gets the torrent's name as it is" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = tmp.join("out")?
+        run_command("printf %s \"$$TORRENT_NAME\" > '$out'", Finished { name: "a\"; $$(b) 'c'", dir: "/d", hash: "ab", size: 5 }, variables())
+        for _ in 0..200 { if (std.sys.Fs.read_text(out) ?? "").is_empty() { std.sys.Clock.sleep(std.time.millis(10)) } }
+        assert std.sys.Fs.read_text(out)? == "a\"; $$(b) 'c'"
+    }
+}

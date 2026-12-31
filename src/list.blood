@@ -1,0 +1,649 @@
+/// The engine's list of torrents, and what each command and report does to it. It touches neither
+/// the disk nor the network; what has to happen elsewhere is returned as `Effect`s.
+namespace bloodorrent.list
+
+/// A file as it's shown, and where it is in the torrent's folder.
+pub struct Item { path: str, len: u64, place: str }
+
+/// A file to delete. With `len`, only if it has that length, as it may not be the torrent's.
+@derive(Eq, Show)
+pub struct Doomed { path: str, len: Option<u64> }
+
+pub struct Row {
+    /// Names the torrent to its session and to viewers; never reused.
+    id: u64
+    entry: bloodorrent.saved.Entry
+    files: Vec<Item>
+    /// Missing bytes in each file, once that's known.
+    files_left: Vec<u64>
+    status: Option<bloodorrent.status.Status>
+    peers: Vec<bloodorrent.api.Peer>
+    sources: Vec<bloodorrent.api.Source>
+    down_history: Vec<u64>
+    up_history: Vec<u64>
+    /// Percent checked, while that's going on.
+    checking: Option<u64>
+    /// Percent moved to another folder.
+    moving: Option<u64>
+    /// What it's waiting for.
+    note: str
+    /// What ended it.
+    trouble: str
+    /// Counts the times it was started.
+    run: u64
+    /// It has a session.
+    live: bool
+    /// It has a session, or waits for one.
+    wanted: bool
+    /// Start it again once its session has ended.
+    again: bool
+    /// The next run checks all of its files.
+    recheck: bool
+    /// Tell the user that it's complete once its files are where they belong.
+    announce: bool
+    /// It downloaded something since it was last complete.
+    fetched: bool
+    /// Take it off the list once its session has ended, and maybe its files off the disk.
+    gone: bool
+    gone_files: bool
+}
+
+pub struct State {
+    rows: Vec<Row>
+    down: u64
+    up: u64
+    dir: str
+    done_dir: str
+    max_active: u64
+    free: u64
+    message: str
+    message_id: u64
+    next_id: u64
+}
+
+/// Something to do outside of the list.
+@derive(Eq, Show)
+pub enum Effect {
+    Start(u64)
+    Stop(u64)
+    /// Delete what's kept for the torrent with this hash.
+    Forget(str)
+    /// Delete these files in a folder.
+    Delete { dir: str, files: Vec<Doomed> }
+    SetLimits
+    Save
+    /// The torrent is complete.
+    Announce(u64)
+    Quit
+}
+
+/// How many torrents fit in a list. Stop flags are made for this many up front.
+pub const MAX_TORRENTS: u64 = 4000
+
+/// The torrent's files, without the folder that they're all in.
+pub fn items(info: bloodorrent.metainfo.Info) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let folder = "${info.name}/"
+    for k in info.shown() {
+        let path = info.files[k].path.clone()
+        out.push(Item { path: if path.starts_with(folder) { path[folder.len()..].clone() } else { path }, len: info.files[k].len, place: info.files[k].path.clone() })
+    }
+    out
+}
+
+pub fn new(s: bloodorrent.saved.State, o: bloodorrent.settings.Settings) -> State {
+    let v = State {
+        rows: [], down: s.down, up: s.up, dir: o.dir.clone(), done_dir: o.done_dir.clone(), max_active: o.max_active,
+        free: 0, message: "", message_id: 0, next_id: 0,
+    }
+    for e in s.torrents { v.push_row(e) }
+    v
+}
+
+priv fn State.push_row(mut v: State, e: bloodorrent.saved.Entry) {
+    v.rows.push(Row {
+        id: v.next_id, entry: e.clone(), files: [], files_left: [],
+        status: if e.size == 0 { .None } else { .Some(bloodorrent.status.Status { total: e.size, left: e.left }) },
+        peers: [], sources: [], down_history: [], up_history: [],
+        checking: .None, moving: .None, note: "", trouble: "", run: 0,
+        live: false, wanted: false, again: false, recheck: false, announce: false, fetched: false, gone: false, gone_files: false,
+    })
+    v.next_id += 1
+}
+
+pub fn State.saved(v: State) -> bloodorrent.saved.State {
+    let list: Vec<bloodorrent.saved.Entry> = []
+    for r in v.rows {
+        if r.gone { continue }
+        let e = r.entry.clone()
+        if r.status is .Some(s) {
+            e.size = s.total
+            e.left = s.left
+            if r.live { e.uploaded += s.uploaded }
+        }
+        list.push(e)
+    }
+    bloodorrent.saved.State { torrents: list, down: v.down, up: v.up }
+}
+
+pub fn State.say(mut v: State, move message: str) {
+    v.message = message
+    v.message_id += 1
+}
+
+/// Starts what should be running when the engine starts.
+pub fn State.start_all(mut v: State) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for r in mut v.rows { r.wanted = r.is_moving() || (!r.entry.paused && (!r.entry.done || r.entry.seed)) }
+    v.schedule(mut out)
+    out
+}
+
+/// Its files have to be moved.
+priv fn Row.is_moving(r: Row) -> bool { !r.entry.move_to.is_empty() || !r.entry.parts.is_empty() }
+
+/// Asks for a torrent to run, or to run again if it does.
+priv fn State.start(mut v: State, i: u64, mut out: Vec<Effect>) {
+    v.rows[i].trouble = ""
+    v.rows[i].note = ""
+    if v.rows[i].live {
+        v.rows[i].again = true
+        out.push(.Stop(v.rows[i].id))
+        return
+    }
+    v.rows[i].wanted = true
+    v.schedule(mut out)
+}
+
+/// Gives free places to the torrents that wait, in the order of the list. Seeds wait behind downloads.
+priv fn State.schedule(mut v: State, mut out: Vec<Effect>) {
+    v.fill_places(mut out)
+    // Downloads that still wait get the places of seeds, the last ones in the list first.
+    let (waiting, leaving): (u64, u64) = (0, 0)
+    for r in v.rows {
+        if r.wanted && !r.live && !r.entry.done { waiting += 1 }
+        if r.live && (r.gone || !r.wanted || (r.again && r.entry.done)) { leaving += 1 }
+    }
+    let i = v.rows.len()
+    while waiting > leaving && i > 0 {
+        i -= 1
+        let busy = v.rows[i].gone || !v.rows[i].wanted || v.rows[i].again || v.rows[i].is_moving() || v.rows[i].checking is .Some(_)
+        if !v.rows[i].live || !v.rows[i].entry.done || busy { continue }
+        v.rows[i].again = true
+        out.push(.Stop(v.rows[i].id))
+        leaving += 1
+    }
+}
+
+priv fn State.fill_places(mut v: State, mut out: Vec<Effect>) {
+    let live: u64 = 0
+    for r in v.rows { if r.live { live += 1 } }
+    for seeds in [false, true] {
+        for r in mut v.rows {
+            if live >= v.max_active { return }
+            if !r.wanted || r.live || r.entry.done != seeds { continue }
+            live += 1
+            r.run += 1
+            r.live = true
+            r.again = false
+            r.down_history.clear()
+            r.up_history.clear()
+            out.push(.Start(r.id))
+        }
+    }
+}
+
+pub fn State.find(v: State, id: u64) -> Option<u64> {
+    for i in 0..v.rows.len() { if v.rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Adds a torrent and starts it. False if it can't be added.
+pub fn State.add(mut v: State, e: bloodorrent.saved.Entry, files: Vec<Item>, mut out: Vec<Effect>) -> bool {
+    for r in v.rows {
+        if r.entry.hash != e.hash { continue }
+        v.say(if r.gone { "${e.name} is still being removed. Try again in a moment" } else { "${e.name} is already in the list" })
+        return false
+    }
+    if v.next_id >= MAX_TORRENTS { v.say("the list is full until bloodorrent is started again"); return false }
+    v.push_row(e)
+    let last = v.rows.len() - 1
+    v.rows[last].files = files.clone()
+    v.start(last, mut out)
+    out.push(.Save)
+    true
+}
+
+/// Takes in what a session reports.
+pub fn State.on_report(mut v: State, r: bloodorrent.swarm.Report) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let .Some(i) = v.find(r.id) else { return out }
+    match r.event {
+        .Contents(info) => {
+            v.rows[i].files = items(info)
+            if v.rows[i].entry.name != info.name {
+                v.rows[i].entry.name = info.name.clone()
+                out.push(.Save)
+            }
+        }
+        .Checking(percent) => { v.rows[i].checking = .Some(percent); v.rows[i].moving = .None }
+        .Moving(percent) => {
+            v.rows[i].moving = .Some(percent)
+            let to = v.rows[i].entry.move_to.clone()
+            // From here on there may be files in both folders.
+            if !v.rows[i].again && !to.is_empty() && to != v.rows[i].entry.dir && !v.rows[i].entry.parts.contains(to) {
+                v.rows[i].entry.parts.push(to)
+                out.push(.Save)
+            }
+        }
+        .Stuck(why) => {
+            v.rows[i].moving = .None
+            v.rows[i].entry.parts.clear()
+            if !v.rows[i].again { v.rows[i].entry.move_to = "" }
+            v.say("can't move ${v.rows[i].entry.name}: $why")
+            v.announce(i, mut out)
+            out.push(.Save)
+        }
+        .Moved(dir) => {
+            v.rows[i].moving = .None
+            v.rows[i].entry.dir = dir.clone()
+            v.rows[i].entry.parts.clear()
+            // It may have been told to go elsewhere since.
+            if v.rows[i].entry.move_to == dir { v.rows[i].entry.move_to = "" }
+            v.announce(i, mut out)
+            out.push(.Save)
+        }
+        .Progress { status, note, peers, sources, files_left } => {
+            v.rows[i].checking = .None
+            // What a run says that's about to be replaced is out of date.
+            let current = !v.rows[i].again
+            if current { v.rows[i].recheck = false }
+            v.rows[i].status = .Some(status)
+            v.rows[i].note = note.clone()
+            v.rows[i].peers = peers.clone()
+            v.rows[i].sources = sources.clone()
+            if !files_left.is_empty() { v.rows[i].files_left = files_left.clone() }
+            remember(mut v.rows[i].down_history, status.down_rate)
+            remember(mut v.rows[i].up_history, status.up_rate)
+            if current && status.total > 0 {
+                if status.downloaded > 0 && !v.rows[i].entry.done { v.rows[i].fetched = true }
+                // Files were changed or deleted since.
+                if status.left > 0 && v.rows[i].entry.done { v.rows[i].entry.done = false; out.push(.Save) }
+                if status.left == 0 { v.complete(i, mut out) }
+            }
+        }
+        .Ended { finished, trouble, uploaded, downloaded, seeded } => {
+            // Nobody stopped it, and nothing is wrong: it found something left to download.
+            let go_on = v.rows[i].wanted && !finished && trouble.is_empty() && !v.rows[i].entry.paused && !v.rows[i].entry.done
+            let again = v.rows[i].again
+            v.rows[i].live = false
+            v.rows[i].wanted = false
+            v.rows[i].again = false
+            v.rows[i].checking = .None
+            v.rows[i].moving = .None
+            v.rows[i].peers.clear()
+            v.rows[i].trouble = if again { "" } else { trouble.clone() }
+            v.rows[i].entry.uploaded += uploaded
+            v.rows[i].entry.seeded += seeded
+            if v.rows[i].status is .Some(s) {
+                // What was sent is now counted in the entry.
+                let still = s
+                still.uploaded = 0
+                still.down_rate = 0
+                still.up_rate = 0
+                still.peers = 0
+                v.rows[i].status = .Some(still)
+            }
+            if v.rows[i].gone {
+                v.drop_row(i, mut out)
+                v.schedule(mut out)
+                return out
+            }
+            if finished && !again {
+                if downloaded > 0 && !v.rows[i].entry.done { v.rows[i].fetched = true }
+                v.complete(i, mut out)
+            }
+            // A paused one only runs for its files to be moved or checked.
+            if go_on || (again && (!v.rows[i].entry.paused || v.rows[i].recheck || v.rows[i].is_moving())) { v.rows[i].wanted = true }
+            // A download that stops here has nothing left to do; a seed has reached its goal.
+            if finished && !v.rows[i].wanted && v.rows[i].entry.seed && v.rows[i].entry.done { v.rows[i].entry.seed = false; v.say("${v.rows[i].entry.name} has been seeded enough") }
+            v.schedule(mut out)
+            out.push(.Save)
+        }
+    }
+    out
+}
+
+/// Notes that a torrent is complete. The user only hears of it if something was downloaded.
+priv fn State.complete(mut v: State, i: u64, mut out: Vec<Effect>) {
+    if v.rows[i].entry.done { return }
+    let fresh = v.rows[i].fetched
+    v.rows[i].fetched = false
+    v.rows[i].entry.done = true
+    for left in mut v.rows[i].files_left { left = 0 }
+    v.rows[i].announce = fresh
+    if fresh && !v.done_dir.is_empty() && v.rows[i].entry.dir != v.done_dir && v.rows[i].entry.move_to.is_empty() {
+        v.rows[i].entry.move_to = v.done_dir.clone()
+        v.start(i, mut out)
+    }
+    v.announce(i, mut out)
+    out.push(.Save)
+}
+
+priv fn State.announce(mut v: State, i: u64, mut out: Vec<Effect>) {
+    if !v.rows[i].announce || !v.rows[i].entry.move_to.is_empty() { return }
+    v.rows[i].announce = false
+    out.push(.Announce(v.rows[i].id))
+}
+
+priv fn remember(mut history: Vec<u64>, rate: u64) {
+    if history.len() >= bloodorrent.api.HISTORY { let _ = try history.remove(0) }
+    history.push(rate)
+}
+
+priv fn State.drop_row(mut v: State, i: u64, mut out: Vec<Effect>) {
+    let r = v.rows.remove(i) ?? return
+    out.push(.Forget(r.entry.hash.clone()))
+    if r.gone_files {
+        let wanted: Vec<bool> = Vec.filled(r.files.len(), r.entry.only.is_empty())
+        for n in r.entry.only { if n >= 1 && n <= wanted.len() { wanted[n - 1] = true } }
+        let folders = r.entry.parts.clone()
+        folders.push(r.entry.dir.clone())
+        for dir in folders {
+            let files: Vec<Doomed> = []
+            let own = dir == r.entry.dir
+            for k in 0..r.files.len() { files.push(Doomed { path: r.files[k].place.clone(), len: if own && wanted[k] { .None } else { .Some(r.files[k].len) } }) }
+            out.push(.Delete { dir: dir.clone(), files })
+        }
+    }
+}
+
+/// Does what a viewer asks for, except for adding torrents, which needs the disk.
+pub fn State.on_command(mut v: State, c: bloodorrent.api.Command) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let id = match c {
+        .Add { .. } | .AddFile { .. } => return out
+        .Stop => return [.Quit]
+        .Limits { down, up } => {
+            v.down = down
+            v.up = up
+            return [.SetLimits, .Save]
+        }
+        .Pause { id, .. } | .Remove { id, .. } | .Seed { id, .. } | .InOrder { id, .. } | .Files { id, .. } | .Move { id, .. } | .Order { id, .. } | .Recheck { id } => id
+    }
+    let .Some(i) = v.find(id) else { return out }
+    if v.rows[i].gone { return out }
+    match c {
+        .Pause { on, .. } => v.pause(i, on, mut out)
+        .Remove { files, .. } => {
+            v.rows[i].gone = true
+            v.rows[i].gone_files = files
+            if v.rows[i].live { out.push(.Stop(id)) } else { v.drop_row(i, mut out) }
+        }
+        .Seed { on, .. } => {
+            v.rows[i].entry.seed = on
+            // Seeding on after the goal was reached starts to count again.
+            if on && v.rows[i].entry.done {
+                v.rows[i].entry.seeded = 0
+                v.rows[i].entry.ratio_from = v.rows[i].entry.uploaded + (if v.rows[i].status is .Some(s) { s.uploaded } else { 0 })
+            }
+            if !v.rows[i].entry.paused && (v.rows[i].wanted || on) { v.start(i, mut out) }
+        }
+        .InOrder { on, .. } => {
+            v.rows[i].entry.in_order = on
+            if v.rows[i].wanted && !v.rows[i].entry.done { v.start(i, mut out) }
+        }
+        .Files { skip, high, .. } => if !v.choose(i, skip, high, mut out) { return out }
+        .Move { dir, .. } => {
+            if dir.is_empty() { return out }
+            let old = std.mem.replace(mut v.rows[i].entry.move_to, dir.clone())
+            // Its own folder calls off a move, which brings back what's already gone.
+            if dir == v.rows[i].entry.dir && old.is_empty() && v.rows[i].entry.parts.is_empty() { v.rows[i].entry.move_to = ""; return out }
+            if v.rows[i].live && !old.is_empty() && !v.rows[i].entry.parts.contains(old) { v.rows[i].entry.parts.push(old) }
+            // One that's paused or done runs once, which is over soon.
+            v.start(i, mut out)
+        }
+        .Order { up, .. } => {
+            let to = if up { if i == 0 { return out } else { i - 1 } } else { if i + 1 == v.rows.len() { return out } else { i + 1 } }
+            v.rows.swap(i, to)
+        }
+        .Recheck { .. } => {
+            v.rows[i].recheck = true
+            v.start(i, mut out)
+        }
+        .Add { .. } | .AddFile { .. } | .Stop | .Limits { .. } => {}
+    }
+    out.push(.Save)
+    out
+}
+
+priv fn State.pause(mut v: State, i: u64, on: bool, mut out: Vec<Effect>) {
+    v.rows[i].entry.paused = on
+    if !on { v.start(i, mut out); return }
+    v.rows[i].again = false
+    v.rows[i].wanted = false
+    if v.rows[i].live { out.push(.Stop(v.rows[i].id)) }
+}
+
+/// Takes a choice of files. False if it can't be used or is the same as before.
+priv fn State.choose(mut v: State, i: u64, skip: Vec<u64>, high: Vec<u64>, mut out: Vec<Effect>) -> bool {
+    let count = v.rows[i].files.len()
+    let only: Vec<u64> = []
+    let first: Vec<u64> = []
+    for n in 1..=count {
+        if skip.contains(n) { continue }
+        only.push(n)
+        if high.contains(n) { first.push(n) }
+    }
+    if only.is_empty() { v.say("at least one file has to stay"); return false }
+    if only.len() == count { only.clear() }
+    let same = only == v.rows[i].entry.only
+    if same && first == v.rows[i].entry.high { return false }
+    v.rows[i].entry.only = only
+    v.rows[i].entry.high = first
+    if !same { v.rows[i].entry.done = false }
+    if !v.rows[i].entry.paused && !v.rows[i].entry.done { v.start(i, mut out) }
+    true
+}
+
+priv fn Row.kind(r: Row) -> bloodorrent.api.Kind {
+    if !r.trouble.is_empty() { return .Failed }
+    if r.entry.paused && !r.wanted { return .Paused }
+    if r.checking is .Some(_) || r.moving is .Some(_) { return .Checking }
+    if !r.live { return if r.wanted { .Waiting } else if r.entry.done { .Done } else { .Paused } }
+    if r.entry.done { .Seeding } else { .Downloading }
+}
+
+/// What a torrent is doing, in a few words.
+priv fn Row.doing(r: Row) -> str {
+    if r.gone { return "removing" }
+    if !r.trouble.is_empty() { return r.trouble.clone() }
+    if r.entry.paused && !r.wanted { return if r.live { "stopping" } else { "paused" } }
+    if r.moving is .Some(p) { return "moving $p%" }
+    if r.checking is .Some(p) { return "checking $p%" }
+    if !r.live { return if r.wanted { "waiting for its turn" } else if r.entry.done { "done" } else { "stopped" } }
+    let .Some(s) = r.status else { return "starting" }
+    if s.total > 0 && s.left == 0 { return if r.entry.seed { "seeding" } else { "finishing" } }
+    if s.peers == 0 && s.down_rate == 0 { return if r.note.is_empty() { "looking for peers" } else { r.note.clone() } }
+    if s.total == 0 { return "getting the file list" }
+    if s.down_rate == 0 { "waiting for data" } else { "${bloodorrent.status.duration(s.left / s.down_rate)} left" }
+}
+
+/// What viewers show, with the details of the torrent `about`.
+pub fn State.update(v: State, about: Option<u64>) -> bloodorrent.api.Update {
+    let torrents: Vec<bloodorrent.api.Torrent> = Vec.with_capacity(v.rows.len())
+    for r in v.rows {
+        let s = r.status ?? bloodorrent.status.Status {}
+        torrents.push(bloodorrent.api.Torrent {
+            id: r.id, hash: r.entry.hash.clone(), name: r.entry.name.clone(), dir: r.entry.dir.clone(),
+            kind: r.kind(), doing: r.doing(), size: s.total, left: s.left, down_rate: s.down_rate, up_rate: s.up_rate,
+            uploaded: r.entry.uploaded + s.uploaded, peers: s.peers, files: r.files.len(),
+            files_chosen: if r.entry.only.is_empty() { r.files.len() } else { r.entry.only.len() },
+            seed: r.entry.seed, in_order: r.entry.in_order, paused: r.entry.paused,
+        })
+    }
+    let details: Option<bloodorrent.api.Details> = .None
+    if about is .Some(id) { if v.find(id) is .Some(i) { details = .Some(v.rows[i].describe()) } }
+    bloodorrent.api.Update {
+        version: bloodorrent.api.VERSION, torrents, down_limit: v.down, up_limit: v.up, dir: v.dir.clone(), free: v.free,
+        message: v.message.clone(), message_id: v.message_id, details,
+    }
+}
+
+priv fn Row.describe(r: Row) -> bloodorrent.api.Details {
+    let files: Vec<bloodorrent.api.File> = Vec.with_capacity(r.files.len())
+    // Marks instead of searches, as there can be many thousands of files.
+    let wanted: Vec<bool> = Vec.filled(r.files.len(), r.entry.only.is_empty())
+    let high: Vec<bool> = Vec.filled(r.files.len(), false)
+    for n in r.entry.only { if n >= 1 && n <= wanted.len() { wanted[n - 1] = true } }
+    for n in r.entry.high { if n >= 1 && n <= high.len() { high[n - 1] = true } }
+    for k in 0..r.files.len() {
+        let left = if k < r.files_left.len() { r.files_left[k] } else if r.entry.done && wanted[k] { 0 } else { r.files[k].len }
+        files.push(bloodorrent.api.File { path: r.files[k].path.clone(), size: r.files[k].len, left, wanted: wanted[k], high: high[k] })
+    }
+    bloodorrent.api.Details {
+        id: r.id, magnet: r.entry.magnet(), peers: r.peers.clone(), sources: r.sources.clone(), files,
+        down_history: r.down_history.clone(), up_history: r.up_history.clone(),
+    }
+}
+
+priv fn entry(hash: str) -> bloodorrent.saved.Entry {
+    bloodorrent.saved.Entry { hash: hash.clone(), name: "name $hash", dir: "/d", trackers: [], peers: [], only: [], seed: false, in_order: false, paused: false, done: false }
+}
+
+priv fn of(hashes: Vec<str>) -> State {
+    let torrents: Vec<bloodorrent.saved.Entry> = []
+    for h in hashes { torrents.push(entry(h)) }
+    new(bloodorrent.saved.State { torrents, down: 0, up: 0 }, bloodorrent.settings.Settings { dir: "/d" })
+}
+
+priv fn report(id: u64, move event: bloodorrent.swarm.Event) -> bloodorrent.swarm.Report { bloodorrent.swarm.Report { id, event } }
+priv fn ended(finished: bool) -> bloodorrent.swarm.Event { .Ended { finished, trouble: "", downloaded: 0, uploaded: 7, seeded: 3 } }
+
+priv fn progress(left: u64) -> bloodorrent.swarm.Event {
+    let status = bloodorrent.status.Status { total: 10, left, down_rate: 1, uploaded: 5, downloaded: 10 - left, peers: 1 }
+    .Progress { status, note: "", peers: [], sources: [], files_left: [] }
+}
+
+test "only what should run is started, and the rest waits in order" {
+    let v = of(["a", "b", "c", "d"])
+    v.max_active = 2
+    v.rows[0].entry.done = true
+    v.rows[0].entry.seed = true
+    v.rows[1].entry.paused = true
+    assert v.start_all() == [.Start(2), .Start(3)]
+    assert v.rows[0].kind() == .Waiting && v.rows[1].kind() == .Paused
+    // A download is let in before a seed.
+    assert v.on_command(.Pause { id: 1, on: false }) == [.Save]
+    assert v.on_report(report(2, ended(true))) == [.Save, .Start(1), .Save]
+    assert v.on_report(report(3, ended(true))) == [.Save, .Start(0), .Save]
+}
+
+test "pausing stops, and going on starts a new run once the old one has ended" {
+    let v = of(["a", "b"])
+    let _ = v.start_all()
+    assert v.on_command(.Pause { id: 0, on: true }) == [.Stop(0), .Save] && v.rows[0].doing() == "stopping"
+    assert v.on_command(.Pause { id: 0, on: false }) == [.Stop(0), .Save] && v.rows[0].run == 1
+    assert v.on_report(report(0, ended(false))) == [.Start(0), .Save] && v.rows[0].run == 2
+    assert v.on_command(.Pause { id: 0, on: true }) == [.Stop(0), .Save]
+    assert v.on_report(report(0, ended(false))) == [.Save] && v.rows[0].doing() == "paused"
+    assert v.rows[0].entry.uploaded == 14 && v.rows[0].entry.seeded == 6
+}
+
+test "a recheck reaches the next run, and damage is downloaded again" {
+    let v = of(["a"])
+    v.rows[0].entry.done = true
+    assert v.on_command(.Recheck { id: 0 }) == [.Start(0), .Save] && v.rows[0].recheck
+    assert v.on_report(report(0, progress(4))) == [.Save] && !v.rows[0].entry.done && !v.rows[0].recheck
+    assert v.on_report(report(0, ended(false))) == [.Start(0), .Save]
+    // The last word of the old run doesn't count.
+    assert v.on_command(.Recheck { id: 0 }) == [.Stop(0), .Save]
+    assert v.on_report(report(0, progress(0))).is_empty() && v.rows[0].recheck && !v.rows[0].entry.done
+    assert v.on_report(report(0, ended(false))) == [.Start(0), .Save] && v.rows[0].recheck
+    assert v.on_report(report(0, progress(0))) == [.Announce(0), .Save]
+}
+
+test "a download gets the place of a seed" {
+    let v = of(["a", "b", "c"])
+    v.max_active = 2
+    for i in 0..2 { v.rows[i].entry.done = true; v.rows[i].entry.seed = true }
+    v.rows[2].entry.paused = true
+    assert v.start_all() == [.Start(0), .Start(1)]
+    assert v.on_command(.Pause { id: 2, on: false }) == [.Stop(1), .Save]
+    assert v.on_command(.Order { id: 2, up: true }) == [.Save]
+    assert v.on_report(report(1, ended(false))) == [.Start(2), .Save] && v.rows[2].kind() == .Waiting
+}
+
+test "a move that's broken off, changed or refused loses nothing" {
+    let v = of(["a"])
+    let _ = v.start_all()
+    v.rows[0].files = [Item { path: "x", len: 1, place: "x" }]
+    assert v.on_command(.Move { id: 0, dir: "/d" }).is_empty()
+    assert v.on_command(.Move { id: 0, dir: "/e" }) == [.Stop(0), .Save]
+    assert v.on_report(report(0, ended(false))) == [.Start(0), .Save]
+    assert v.on_report(report(0, .Moving(5))) == [.Save] && v.on_report(report(0, .Moving(6))).is_empty()
+    assert v.on_command(.Move { id: 0, dir: "/d" }) == [.Stop(0), .Save] && v.rows[0].entry.parts == ["/e"]
+    assert v.on_command(.Pause { id: 0, on: true }) == [.Stop(0), .Save] && v.on_report(report(0, ended(false))) == [.Save]
+    // Its files are brought together even if it's paused, and it knows where they all are.
+    assert v.on_command(.Move { id: 0, dir: "/f" }) == [.Start(0), .Save] && v.saved().torrents[0].parts == ["/e"]
+    assert v.on_report(report(0, .Stuck("full"))) == [.Save] && v.rows[0].entry.move_to == "" && v.rows[0].entry.dir == "/d"
+    assert v.on_report(report(0, ended(false))) == [.Save] && v.rows[0].kind() == .Paused
+    v.rows[0].entry.parts = ["/e"]
+    assert v.on_command(.Remove { id: 0, files: true }) == [
+        .Forget("a"), .Delete { dir: "/e", files: [Doomed { path: "x", len: .Some(1) }] }, .Delete { dir: "/d", files: [Doomed { path: "x", len: .None }] }, .Save,
+    ]
+}
+
+test "seeding again starts the ratio from zero" {
+    let v = of(["a"])
+    v.rows[0].entry.done = true
+    v.rows[0].entry.uploaded = 50
+    assert v.on_command(.Seed { id: 0, on: true }) == [.Start(0), .Save] && v.rows[0].entry.ratio_from == 50
+}
+
+test "removing waits for the session, and deletes only what was asked for" {
+    let v = of(["a", "b"])
+    let _ = v.start_all()
+    v.rows[0].files = [Item { path: "x", len: 1, place: "name a/x" }, Item { path: "s/y", len: 1, place: "name a/s/y" }]
+    assert v.on_command(.Remove { id: 0, files: true }) == [.Stop(0), .Save] && v.saved().torrents.len() == 1
+    assert v.on_report(report(0, ended(false))) == [.Forget("a"), .Delete { dir: "/d", files: [Doomed { path: "name a/x", len: .None }, Doomed { path: "name a/s/y", len: .None }] }]
+    assert v.on_command(.Remove { id: 1, files: false }) == [.Stop(1), .Save]
+    assert v.on_report(report(1, ended(false))) == [.Forget("b")] && v.rows.is_empty()
+}
+
+test "a finished download moves, and is announced from its new place" {
+    let v = of(["a"])
+    v.done_dir = "/films"
+    v.rows[0].entry.seed = true
+    let _ = v.start_all()
+    assert v.on_report(report(0, progress(5))).is_empty()
+    assert v.on_report(report(0, progress(0))) == [.Stop(0), .Save]
+    assert v.on_report(report(0, ended(false))) == [.Start(0), .Save] && v.rows[0].entry.move_to == "/films"
+    assert v.on_report(report(0, .Moved("/films"))) == [.Announce(0), .Save] && v.rows[0].entry.dir == "/films"
+    assert v.on_report(report(0, progress(0))).is_empty()
+    // One that was complete to begin with isn't news.
+    let old = of(["b"])
+    old.done_dir = "/films"
+    let _ = old.start_all()
+    assert old.on_report(report(0, ended(true))) == [.Save, .Save] && old.rows[0].entry.move_to == ""
+}
+
+test "files are chosen, and the torrent runs again with them" {
+    let v = of(["a"])
+    let _ = v.start_all()
+    v.rows[0].files = [Item { path: "x", len: 1, place: "name a/x" }, Item { path: "y", len: 2, place: "name a/y" }]
+    assert v.on_command(.Files { id: 0, skip: [1], high: [1, 2] }) == [.Stop(0), .Save]
+    assert v.rows[0].entry.only == [2] && v.rows[0].entry.high == [2]
+    assert v.on_command(.Files { id: 0, skip: [1, 2], high: [] }).is_empty() && v.message.contains("one file")
+    let .Some(d) = v.update(.Some(0)).details else { fail std.NotFound {} }
+    assert !d.files[0].wanted && d.files[1].high && d.files[1].left == 2
+}
+
+test "the order can be changed, and a torrent is added once" {
+    let v = of(["a", "b"])
+    assert v.on_command(.Order { id: 1, up: true }) == [.Save] && v.rows[0].id == 1
+    assert v.on_command(.Order { id: 1, up: true }).is_empty()
+    let out: Vec<Effect> = []
+    assert v.add(entry("c"), [], mut out) && out == [.Start(2), .Save]
+    assert !v.add(entry("c"), [], mut out) && v.message.contains("already")
+}

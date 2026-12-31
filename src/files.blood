@@ -1,0 +1,175 @@
+/// A torrent's files as a whole: moving and deleting them, and remembering what was right with them.
+namespace bloodorrent.files
+
+const COPY_SIZE: u64 = 4_194_304
+
+/// Moves the torrent's files from one folder to another. False if it was stopped; the rest moves
+/// when this is called again. `Invalid` means that nothing was moved.
+pub fn relocate(info: bloodorrent.metainfo.Info, from: str, to: str, links: bloodorrent.swarm.Links) -> bool needs { std.sys.Fs } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    refuse_clash(info, from, to)?
+    let done: u64 = 0
+    for f in info.files {
+        if links.is_stopped() { return false }
+        links.tell(.Moving(done * 100 / info.total))
+        let here = std.path.join(from, f.path)
+        done += f.len
+        if f.pad || !std.sys.Fs.exists(here)? { continue }
+        let there = std.path.join(to, f.path)
+        std.sys.Fs.make_dir_all(std.path.parent(there) ?? to)?
+        // Another disk needs a copy.
+        if (try std.sys.Fs.rename(here, there)).is_ok() { continue }
+        if !copy(here, there, done - f.len, info.total, links)? { return false }
+        std.sys.Fs.remove(here)?
+    }
+    tidy(info, from)
+    true
+}
+
+/// Copies under another name first, so that a file with the right name is always whole.
+priv fn copy(from: str, to: str, before: u64, total: u64, links: bloodorrent.swarm.Links) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let half = "$to.moving"
+    let n: u64 = 2
+    // Never something that's already there.
+    while std.sys.Fs.exists(half)? { half = "$to.moving$n"; n += 1 }
+    let whole = false
+    defer if !whole { let _ = try std.sys.Fs.remove(half) }
+    if !fill(from, half, before, total, links)? { return false }
+    std.sys.Fs.rename(half, to)?
+    whole = true
+    true
+}
+
+priv fn fill(from: str, to: str, before: u64, total: u64, links: bloodorrent.swarm.Links) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open(to, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move target)
+    let buffer = std.bytes.Bytes.with_capacity(COPY_SIZE)
+    let at: u64 = 0
+    loop {
+        if links.is_stopped() { return false }
+        links.tell(.Moving((before + at) * 100 / total))
+        buffer.clear()
+        let n = std.sys.Fs.read_at(source, at, COPY_SIZE, mut buffer)?
+        if n == 0 { break }
+        let _ = std.sys.Fs.write_at(target, at, buffer)?
+        at += n
+    }
+    std.sys.Fs.sync(target, .Ordered)?
+    true
+}
+
+/// Removes the torrent's folders that are now empty.
+priv fn tidy(info: bloodorrent.metainfo.Info, dir: str) needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for f in info.files { paths.push(f.path.clone()) }
+    prune(dir, paths)
+}
+
+/// Never write over something of the user's.
+priv fn refuse_clash(info: bloodorrent.metainfo.Info, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    for f in info.files {
+        if f.pad || !std.sys.Fs.exists(std.path.join(from, f.path))? { continue }
+        let there = std.path.join(to, f.path)
+        if std.sys.Fs.exists(there)? { fail bloodorrent.metainfo.Invalid { why: "$there already exists" } }
+    }
+}
+
+/// Moves the torrent's files from several folders into one. See `relocate`.
+pub fn gather(info: bloodorrent.metainfo.Info, folders: Vec<str>, to: str, links: bloodorrent.swarm.Links) -> bool needs { std.sys.Fs } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    for from in folders { if from != to { refuse_clash(info, from, to)? } }
+    for from in folders { if from != to { if !relocate(info, from, to, links)? { return false } } }
+    true
+}
+
+/// Deletes files of a torrent, and then the folders they leave empty.
+pub fn delete(dir: str, files: Vec<bloodorrent.list.Doomed>) needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for f in files {
+        let path = std.path.join(dir, f.path)
+        paths.push(f.path.clone())
+        if f.len is .Some(len) { if (std.sys.Fs.lstat(path) ?? continue).len != len { continue } }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    prune(dir, paths)
+}
+
+priv fn prune(dir: str, paths: Vec<str>) needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    for p in paths {
+        let end = p.len()
+        while (try p[..end].rfind("/")).ok() is .Some(slash) {
+            let folder = p[..slash].clone()
+            // Its parents were noted with it.
+            if folders.contains(folder) { break }
+            folders.push(folder)
+            end = slash
+        }
+    }
+    // The deepest first.
+    folders.sort_by { a, b => b.len().cmp(a.len()) }
+    for f in folders {
+        let path = std.path.join(dir, f)
+        if (std.sys.Fs.list(path) ?? continue).is_empty() { let _ = try std.sys.Fs.remove_tree(path) }
+    }
+}
+
+// What was right when a torrent last ran, so that it doesn't have to be checked again.
+
+const MARK: [u8; 8] = b"BLDHAVE1"
+
+/// How a file looked: a change to it moves at least one of these.
+@derive(Copy, Eq)
+struct Look { len: u64, time: u64 }
+
+priv fn look(path: str) -> Option<Look> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return .None
+    .Some(Look { len: s.len, time: std.num.max(s.modified.ns, 0).to_u64() })
+}
+
+/// Writes down the pieces we have and how the files look. They have to be closed: some systems
+/// only note the time of the last write then.
+pub fn remember(path: str, info: bloodorrent.metainfo.Info, dir: str, have: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MARK)
+    out.push_u32_be(have.len().to_u32())
+    out.push_bytes(have)
+    for f in info.files {
+        let l = (if f.pad { Option<Look>.None } else { look(std.path.join(dir, f.path)) }) ?? Look { len: 0, time: 0 }
+        out.push_u64_be(l.len)
+        out.push_u64_be(l.time)
+    }
+    std.sys.Fs.write_atomic(path, out)?
+}
+
+/// What's known about a piece without looking at it.
+@derive(Copy, Eq, Show)
+pub enum Known { Right, Missing, Unsure }
+
+/// Finds out which pieces have to be checked. `existed` says which files were there before they
+/// were opened; new ones are empty.
+pub fn recall(path: str, info: bloodorrent.metainfo.Info, dir: str, existed: Vec<bool>, count: u64) -> Vec<Known> needs { std.sys.Fs } {
+    let known: Vec<Known> = Vec.filled(count, .Missing)
+    let looks: Vec<Look> = []
+    let saved = std.sys.Fs.read(path) ?? []
+    let r = std.bytes.Reader.new(saved)
+    if r.take(8) is .Some(mark) {
+        if bloodorrent.wire.same(mark, MARK) {
+            let bytes = (r.u32_be() ?? 0).to_u64()
+            if r.take(bytes) is .Some(have) {
+                for p in 0..count { if bloodorrent.pieces.has_bit(have, p) { known[p] = .Right } }
+            }
+            while r.u64_be() is .Some(len) { looks.push(Look { len, time: r.u64_be() ?? 0 }) }
+        }
+    }
+    let usable = looks.len() == info.files.len()
+    for i in 0..info.files.len() {
+        let f = info.files.view_of()[i..i + 1]
+        if f[0].len == 0 || f[0].pad { continue }
+        if usable && existed[i] { if look(std.path.join(dir, f[0].path)) is .Some(l) { if l == looks[i] { continue } } }
+        for p in f[0].start / info.piece_len..=(f[0].start + f[0].len - 1) / info.piece_len {
+            if existed[i] { known[p] = .Unsure } else if known[p] != .Unsure { known[p] = .Missing }
+        }
+    }
+    known
+}

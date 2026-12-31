@@ -1,0 +1,440 @@
+/// Makes `.torrent` files. The same files and options always give the same torrent.
+namespace bloodorrent.create
+
+@derive(Copy)
+pub enum Format {
+    /// What every client understands.
+    V1
+    /// Only for clients that know BitTorrent v2.
+    V2
+    /// Both, for every client. Padding makes each file start with a piece.
+    Hybrid
+}
+
+pub struct Options {
+    format: Format
+    /// Groups of trackers, the ones to try first in front.
+    trackers: Vec<Vec<str>> = []
+    /// Web servers that have the files.
+    web: Vec<str> = []
+    private: bool = false
+    comment: str = ""
+    /// 0 chooses one that suits the size.
+    piece_len: u64 = 0
+}
+
+/// What goes into a torrent, before anything is hashed.
+pub struct Plan {
+    /// The folder that has the shared file or folder: where to download to in order to seed it.
+    dir: str
+    /// How many bytes will be hashed.
+    size: u64
+    /// Its paths start inside the shared folder, and hashes aren't filled in.
+    priv info: bloodorrent.metainfo.Info
+    /// Where each of the files is on disk.
+    priv disk: Vec<str>
+    /// Whether it's one file and not a folder.
+    priv alone: bool
+}
+
+pub bundle Access = { std.sys.Fs, std.tasks.Tasks }
+
+const MIN_PIECE: u64 = bloodorrent.metainfo.BLOCK
+const MAX_AUTO_PIECE: u64 = 16_777_216
+/// The automatic piece length gives at most this many pieces, and at least half of it, unless
+/// there's too little or too much data for that.
+const MAX_AUTO_PIECES: u64 = 2000
+/// Read and hashed at once: small enough for a processor's own cache.
+const CHUNK: u64 = 262_144
+/// A thread hashes about this much before it takes the next part.
+const TURN: u64 = 8_388_608
+/// What systems leave in folders. Compared in lower case.
+const JUNK: [str; 2] = [".ds_store", "thumbs.db"]
+
+/// Makes the `.torrent` file for a file or folder. `hashed` counts the bytes done, for a progress
+/// line; `plan` says how many there are.
+pub fn create(path: str, o: Options, hashed: std.sync.Atomic<u64>) -> std.bytes.Bytes needs { Access } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    build(plan(path, o)?, o, hashed)?
+}
+
+/// Finds the files and lays out the pieces. Links, empty folders and junk are left out.
+pub fn plan(path: str, o: Options) -> Plan needs { std.sys.Fs } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    check_options(o)?
+    let root = std.sys.Fs.resolve(path)?
+    let disk: Vec<str> = []
+    let files: Vec<bloodorrent.metainfo.File> = []
+    let alone = std.sys.Fs.stat(root)?.kind is .File
+    if alone { add_file(root, name_of(root)?, mut disk, mut files)? } else { add_folder(root, "", 0, mut disk, mut files)? }
+    // Without a list of v1 files, a folder with one file in it looks just like the file.
+    if o.format is .V2 && files.len() == 1 && !files[0].path.contains("/") && !alone {
+        root = disk[0].clone()
+        alone = true
+    }
+    let size: u64 = 0
+    for f in files { size += f.len }
+    if size == 0 { fail bloodorrent.metainfo.Invalid { why: "there's nothing to share in $path" } }
+    let info = bloodorrent.metainfo.Info {
+        name: name_of(root)?, piece_len: if o.piece_len == 0 { suitable(size) } else { o.piece_len }, hashes: [], files, total: 0,
+        private: o.private, raw: [], v2: o.format is .V2,
+    }
+    lay_out(mut info, mut disk, o.format)
+    Plan { dir: std.path.parent_in(std.path.host_flavor(), root) ?? ".", size, info, disk, alone }
+}
+
+priv fn check_options(o: Options) fails { bloodorrent.metainfo.Invalid } {
+    let n = o.piece_len
+    if n != 0 && (n < MIN_PIECE || n > bloodorrent.metainfo.MAX_PIECE || n & (n - 1) != 0) {
+        fail bloodorrent.metainfo.Invalid { why: "the piece length has to be a power of two from 16 KiB to 256 MiB" }
+    }
+    for tier in o.trackers { for url in tier { if !url.contains("://") { fail bloodorrent.metainfo.Invalid { why: "\"$url\" isn't a tracker's address" } } } }
+    for url in o.web { if !bloodorrent.metainfo.is_web(url) { fail bloodorrent.metainfo.Invalid { why: "\"$url\" isn't a web address" } } }
+}
+
+priv fn name_of(path: str) -> str fails { bloodorrent.metainfo.Invalid } {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? fail bloodorrent.metainfo.Invalid { why: "$path has no name to give the torrent" }
+}
+
+priv fn suitable(size: u64) -> u64 {
+    let n = MIN_PIECE
+    while n < MAX_AUTO_PIECE && size / n > MAX_AUTO_PIECES { n *= 2 }
+    n
+}
+
+priv fn add_file(from: str, move path: str, mut disk: Vec<str>, mut files: Vec<bloodorrent.metainfo.File>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    files.push(bloodorrent.metainfo.File { path, start: 0, len: std.sys.Fs.stat(from)?.len })
+    disk.push(from.clone())
+}
+
+/// Adds what's in a folder, in the order that v2 needs: by name, one folder after the other.
+priv fn add_folder(from: str, path: str, depth: u64, mut disk: Vec<str>, mut files: Vec<bloodorrent.metainfo.File>) needs { std.sys.Fs } fails { std.sys.IoError, bloodorrent.metainfo.Invalid } {
+    if depth > bloodorrent.metainfo.MAX_FOLDERS { fail bloodorrent.metainfo.Invalid { why: "$from is in too many folders" } }
+    let found = std.sys.Fs.list_lossless(from)?
+    if !found.invalid.is_empty() { fail bloodorrent.metainfo.Invalid { why: "$from has a file whose name isn't valid text" } }
+    for e in found.entries {
+        let lower = e.name.lower()
+        if JUNK[0] == lower || JUNK[1] == lower { continue }
+        let inside = std.path.join(from, e.name)
+        let name = if path.is_empty() { e.name.clone() } else { "$path/${e.name}" }
+        match e.kind {
+            .File => add_file(inside, name, mut disk, mut files)?
+            .Dir => add_folder(inside, name, depth + 1, mut disk, mut files)?
+            .Symlink | .Other => {}
+        }
+    }
+}
+
+/// Gives each file its place, with padding in front of it if it's a hybrid.
+priv fn lay_out(mut info: bloodorrent.metainfo.Info, mut disk: Vec<str>, format: Format) {
+    let files = std.mem.replace(mut info.files, [])
+    let from = std.mem.replace(mut disk, [])
+    let at: u64 = 0
+    for k in 0..files.len() {
+        let over = at % info.piece_len
+        if files[k].len > 0 && over > 0 && !(format is .V1) {
+            let len = info.piece_len - over
+            if format is .Hybrid {
+                info.files.push(bloodorrent.metainfo.File { path: ".pad/$len", start: at, len, pad: true })
+                disk.push("")
+            }
+            at += len
+        }
+        info.files.push(bloodorrent.metainfo.File { path: files[k].path.clone(), start: at, len: files[k].len })
+        disk.push(from[k].clone())
+        at += files[k].len
+    }
+    for f in info.files { info.total += f.len }
+    if info.v2 { info.lay_pieces() }
+}
+
+/// The hashes of some pieces: 20 bytes for each for v1, and 32 for v2.
+struct Hashes { v1: std.bytes.Bytes, v2: std.bytes.Bytes }
+
+/// Reads and hashes the files on all processors, and puts the torrent together.
+pub fn build(p: Plan, o: Options, hashed: std.sync.Atomic<u64>) -> std.bytes.Bytes needs { Access } fails { std.sys.IoError } {
+    let count = if p.info.v2 { p.info.count() } else { (p.info.total - 1) / p.info.piece_len + 1 }
+    let turn = std.num.max(TURN / p.info.piece_len, 1)
+    let turns = (count + turn - 1) / turn
+    let (v1, v2) = (!(o.format is .V2), !(o.format is .V1))
+    let parts = std.tasks.all_n(turns, std.tasks.Tasks.width()) { n =>
+        try hash_pieces(p, n * turn, std.num.min((n + 1) * turn, count), v1, v2, hashed)
+    }?
+    let all = Hashes { v1: std.bytes.Bytes.with_capacity(if v1 { count * 20 } else { 0 }), v2: std.bytes.Bytes.with_capacity(if v2 { count * 32 } else { 0 }) }
+    for h in parts {
+        all.v1.push_bytes(h.v1)
+        all.v2.push_bytes(h.v2)
+    }
+    write(p, o, all)
+}
+
+/// A file that stays open for as long as it's read from.
+struct Source { fd: i32, file: u64 }
+
+priv fn Source.open(mut s: Source, p: Plan, file: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.fd >= 0 && s.file == file { return }
+    s.close()
+    let fd = std.sys.Fs.open(p.disk[file], .Read)?
+    s.fd = std.os.into_raw(move fd)
+    s.file = file
+}
+
+priv fn Source.close(mut s: Source) needs { std.sys.Fs } {
+    if s.fd < 0 { return }
+    let fd = std.os.from_raw(s.fd)
+    std.sys.Fs.close_quiet(move fd)
+    s.fd = -1
+}
+
+priv fn Source.read(s: Source, p: Plan, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(s.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    if std.sys.Fs.read_at(fd, at, len, mut into)? < len { fail std.sys.io(.UnexpectedEof, p.disk[s.file]) }
+}
+
+/// Hashes pieces `from` to `to`, which can span many files, or be a small part of one.
+priv fn hash_pieces(p: Plan, from: u64, to: u64, v1: bool, v2: bool, hashed: std.sync.Atomic<u64>) -> Hashes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Hashes { v1: std.bytes.Bytes.new(), v2: std.bytes.Bytes.new() }
+    let source = Source { fd: -1, file: 0 }
+    defer source.close()
+    let buffer = std.bytes.Bytes.with_capacity(CHUNK)
+    for piece in from..to {
+        let sha = std.crypto.Sha1.new()
+        let tree = bloodorrent.merkle.Piece.new()
+        let at = piece * p.info.piece_len
+        let end = at + p.info.size_of(piece)
+        let k = p.info.file_at(at)
+        // With v2 this file has the whole piece, but for padding.
+        let first = k
+        while at < end {
+            let f = p.info.files.view_of()[k..k + 1]
+            let n = std.num.min(std.num.min(f[0].start + f[0].len, end) - at, CHUNK)
+            if n == 0 { k += 1; continue }
+            buffer.clear()
+            if f[0].pad {
+                buffer.resize(n, 0)
+            } else {
+                source.open(p, k)?
+                source.read(p, at - f[0].start, n, mut buffer)?
+                if v2 { tree.add(buffer) }
+                let _ = hashed.fetch_add(n, .Relaxed)
+            }
+            if v1 { sha.update(buffer) }
+            at += n
+        }
+        if v1 { out.v1.push_bytes(sha.finish()) }
+        if v2 { out.v2.push_bytes(tree.root(bloodorrent.metainfo.tree_height(p.info.files[first].len, p.info.piece_len))) }
+    }
+    out
+}
+
+// Bencode
+
+priv fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_u64(text.len())
+    out.push_byte(':')
+    out.push_bytes(text)
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, key: str, n: u64) {
+    push_text(mut out, key)
+    out.push_byte('i')
+    out.push_u64(n)
+    out.push_byte('e')
+}
+
+/// Puts the torrent together. Keys have to be in order.
+priv fn write(p: Plan, o: Options, h: Hashes) -> std.bytes.Bytes {
+    let layers = std.bytes.Bytes.new()
+    let info = std.bytes.Bytes.with_capacity(h.v1.len() + 1024)
+    info.push_byte('d')
+    if !(o.format is .V1) {
+        push_text(mut info, "file tree")
+        push_trees(mut info, mut layers, p, h.v2)
+    }
+    if !(o.format is .V2) { push_files(mut info, p) }
+    if !(o.format is .V1) { push_number(mut info, "meta version", 2) }
+    push_text(mut info, "name")
+    push_text(mut info, p.info.name)
+    push_number(mut info, "piece length", p.info.piece_len)
+    if !(o.format is .V2) {
+        push_text(mut info, "pieces")
+        push_text(mut info, h.v1)
+    }
+    if o.private { push_number(mut info, "private", 1) }
+    info.push_byte('e')
+
+    let out = std.bytes.Bytes.with_capacity(info.len() + layers.len() + 1024)
+    out.push_byte('d')
+    push_trackers(mut out, o.trackers)
+    if !o.comment.is_empty() {
+        push_text(mut out, "comment")
+        push_text(mut out, o.comment)
+    }
+    push_text(mut out, "created by")
+    push_text(mut out, "Bloodorrent ${bloodorrent.api.VERSION}")
+    push_text(mut out, "info")
+    out.push_bytes(info)
+    out.push_bytes(layers)
+    if !o.web.is_empty() {
+        push_text(mut out, "url-list")
+        out.push_byte('l')
+        for url in o.web { push_text(mut out, url) }
+        out.push_byte('e')
+    }
+    out.push_byte('e')
+    out
+}
+
+priv fn push_trackers(mut out: std.bytes.Bytes, tiers: Vec<Vec<str>>) {
+    let first = ""
+    let count: u64 = 0
+    for tier in tiers {
+        for url in tier {
+            if count == 0 { first = url.clone() }
+            count += 1
+        }
+    }
+    if count == 0 { return }
+    push_text(mut out, "announce")
+    push_text(mut out, first)
+    if count == 1 { return }
+    push_text(mut out, "announce-list")
+    out.push_byte('l')
+    for tier in tiers {
+        if tier.is_empty() { continue }
+        out.push_byte('l')
+        for url in tier { push_text(mut out, url) }
+        out.push_byte('e')
+    }
+    out.push_byte('e')
+}
+
+/// The list of files for v1.
+priv fn push_files(mut out: std.bytes.Bytes, p: Plan) {
+    if p.alone { push_number(mut out, "length", p.info.files[0].len); return }
+    push_text(mut out, "files")
+    out.push_byte('l')
+    for f in p.info.files {
+        out.push_byte('d')
+        if f.pad {
+            push_text(mut out, "attr")
+            push_text(mut out, "p")
+        }
+        push_number(mut out, "length", f.len)
+        push_text(mut out, "path")
+        out.push_byte('l')
+        for part in f.path.split("/") { push_text(mut out, part) }
+        out.push_str("ee")
+    }
+    out.push_byte('e')
+}
+
+/// The tree of files for v2, and next to it the piece hashes of those longer than a piece.
+priv fn push_trees(mut out: std.bytes.Bytes, mut layers: std.bytes.Bytes, p: Plan, hashes: [u8]) {
+    let height = bloodorrent.merkle.levels(p.info.piece_len / bloodorrent.metainfo.BLOCK)
+    let found: Vec<Layer> = []
+    let open: Vec<str> = []
+    out.push_byte('d')
+    for f in p.info.files {
+        if f.pad { continue }
+        let parts = f.path.split("/")
+        let folders = parts.len() - 1
+        let same: u64 = 0
+        while same < open.len() && same < folders && open[same] == parts[same] { same += 1 }
+        while open.len() > same {
+            out.push_byte('e')
+            let _ = try open.pop()
+        }
+        for k in same..folders {
+            push_text(mut out, parts[k])
+            out.push_byte('d')
+            open.push(parts[k].clone())
+        }
+        push_text(mut out, parts[folders])
+        out.push_str("d0:d")
+        push_number(mut out, "length", f.len)
+        if f.len > 0 {
+            let first = f.start / p.info.piece_len
+            let layer = hashes[first * 32..(first + (f.len - 1) / p.info.piece_len + 1) * 32]
+            let root = if f.len > p.info.piece_len { bloodorrent.merkle.layer_root(layer, height) } else { bloodorrent.merkle.hash_in(layer, 0) }
+            push_text(mut out, "pieces root")
+            push_text(mut out, root)
+            if f.len > p.info.piece_len { found.push(Layer { root, from: first * 32, len: layer.len() }) }
+        }
+        out.push_str("ee")
+    }
+    for _ in open { out.push_byte('e') }
+    out.push_byte('e')
+    // Files with the same contents have the same root, and share an entry.
+    found.sort_by { a, b => std.bytes.cmp(a.root, b.root) }
+    push_text(mut layers, "piece layers")
+    layers.push_byte('d')
+    for k in 0..found.len() {
+        if k > 0 && found[k].root == found[k - 1].root { continue }
+        push_text(mut layers, found[k].root)
+        push_text(mut layers, hashes[found[k].from..found[k].from + found[k].len])
+    }
+    layers.push_byte('e')
+}
+
+/// The piece hashes of the file with this root: `len` bytes at `from`.
+@derive(Copy)
+struct Layer { root: [u8; 32], from: u64, len: u64 }
+
+/// The folder `t` that `metainfo` has torrents of.
+priv fn sample(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/t/b/none")?
+    let files: Vec<(str, u64, u8)> = [("a", 40000, 'a'), ("b/c", 0, 0), ("b/d", 32768, 'd'), ("z", 5, 'z'), (".DS_Store", 9, 1), ("b/Thumbs.db", 9, 1)]
+    for (name, len, fill) in files { std.sys.Fs.write("$dir/t/$name", Vec.filled(len, fill))? }
+    // Windows only lets some users make links.
+    let _ = try std.sys.Fs.symlink("a", "$dir/t/link")
+}
+
+test "torrents are the same as those libtorrent makes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        sample(tmp.path())?
+        let hashed: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let v1 = bloodorrent.metainfo.parse(create("${tmp.path()}/t", Options { format: .V1, piece_len: 32768 }, hashed)?)?
+        assert bloodorrent.metainfo.hex(v1.info_hash) == "2d63a9e8b3fe1c0e2726a87141e8152b341658d7" && hashed.load(.Relaxed) == 72773
+        let v2 = bloodorrent.metainfo.parse(create("${tmp.path()}/t/", Options { format: .V2, piece_len: 32768 }, hashed)?)?
+        let .Some(h) = v2.hash2 else { fail std.NotFound {} }
+        assert bloodorrent.metainfo.hex(h) == "23643d4801d8d142d8eb1049f8371e5748d059da7daead0f4b9d99adc7cd4172"
+        let o = Options {
+            format: .Hybrid, piece_len: 32768, private: false, comment: "é", web: ["https://w/"],
+            trackers: [["udp://a:1", "http://b/"], [], ["udp://c:1"]],
+        }
+        let raw = create("${tmp.path()}/t", o, hashed)?
+        let both = bloodorrent.metainfo.parse(raw)?
+        let .Some(h) = both.hash2 else { fail std.NotFound {} }
+        assert bloodorrent.metainfo.hex(both.info_hash) == "1720dc0b39ad479a5be7dbd864b726ae7f0e9466"
+        assert bloodorrent.metainfo.hex(h) == "6f9ab2f5504ffaa1dd9f2c77b7ff001a184f6097f9e4defba6eddb89d4b495d6"
+        assert both.trackers == ["udp://a:1", "http://b/", "udp://c:1"] && both.web == ["https://w/"]
+        assert bloodorrent.wire.same(raw, create("${tmp.path()}/t", o, hashed)?)
+    }
+}
+
+priv fn refused(path: str, o: Options) -> bool needs { std.sys.Fs } {
+    try { let _ = plan(path, o)?; false } catch { bloodorrent.metainfo.Invalid { .. } => true, std.sys.IoError { .. } => false }
+}
+
+test "a lone file in a folder is shared as the file with v2, and the plan says where it is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodorrent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/t")?
+        assert refused("$dir/t", Options { format: .V1 })
+        std.sys.Fs.write("$dir/t/a", [1])?
+        let inner = std.path.join_in(std.path.host_flavor(), dir, "t")
+        assert plan("$dir/t", Options { format: .V2 })?.dir == inner && plan("$dir/t", Options { format: .Hybrid })?.dir == dir
+        assert plan("$dir/t/a", Options { format: .V1 })?.dir == inner
+        for n in [1000u64, 8192, 49152, 536_870_912] { assert refused("$dir/t", Options { format: .V1, piece_len: n }) }
+        assert refused("$dir/t", Options { format: .V1, web: ["ftp://x"] }) && refused("$dir/t", Options { format: .V1, trackers: [["x"]] })
+    }
+}
+
+test "the automatic piece length suits the size" {
+    let sizes: Vec<(u64, u64)> = [(1, 16384), (32_768_000, 16384), (33_000_000, 32768), (5_000_000_000, 4_194_304), (1_000_000_000_000, 16_777_216)]
+    for (size, piece) in sizes { assert suitable(size) == piece }
+}
